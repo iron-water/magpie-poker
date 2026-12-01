@@ -9,228 +9,257 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="app">
+  <div class="app" id="app" data-view="lounge">
+    <!-- ============================== 顶栏 ============================== -->
     <header class="topbar">
-      <div class="brand">
+      <div class="brand" aria-label="牌桌">
         <span class="brand-mark" aria-hidden="true">♠</span>
-        <div class="brand-text">
-          <span class="brand-name">POKER</span>
-          <span class="brand-sub">PRIVATE HOLD'EM</span>
-        </div>
+        <span class="brand-name">牌桌</span>
       </div>
 
-      <div class="top-meta" id="top-table"></div>
+      <div class="table-plate" id="table-plate" hidden>
+        <strong class="plate-name" id="plate-name"></strong>
+        <span class="plate-stakes" id="plate-stakes"></span>
+        <span class="plate-hand" id="plate-hand"></span>
+      </div>
 
-      <div class="top-actions">
-        <div class="conn" id="conn" data-state="connecting" title="本机牌局服务连接状态">
+      <nav class="top-actions" aria-label="牌桌操作">
+        <span class="conn" id="conn" data-state="connecting" title="本机牌局服务连接状态">
           <span class="conn-dot" aria-hidden="true"></span>
           <span class="conn-text" id="conn-text">连接中</span>
-        </div>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-settlement" hidden>结算</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-invite" hidden>邀请</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-log" hidden>日志</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-skin" title="切换牌面皮肤">鎏金</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-settings">设置</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="btn-end" data-pending-key="end" hidden>结束</button>
-        <button class="btn btn-danger-ghost btn-sm" type="button" id="btn-leave" data-pending-key="leave" hidden>离桌</button>
-      </div>
+        </span>
+        <button class="tbtn" type="button" id="btn-settlement" hidden>结算</button>
+        <button class="tbtn" type="button" id="btn-invite" hidden>邀请</button>
+        <button class="tbtn tbtn-log" type="button" id="btn-log" hidden>记录</button>
+        <button class="tbtn" type="button" id="btn-skin" title="切换皮肤">鎏金</button>
+        <button class="tbtn" type="button" id="btn-settings">设置</button>
+        <button class="tbtn" type="button" id="btn-end" data-pending-key="end" hidden>收桌</button>
+        <button class="tbtn tbtn-leave" type="button" id="btn-leave" data-pending-key="leave" hidden>离桌</button>
+      </nav>
     </header>
 
     <main class="main">
       <!-- ============================== 大厅 ============================== -->
-      <section class="view lounge-view" id="lounge-view">
-        <div class="lounge-wrap">
-          <div class="lounge-hero">
-            <div class="hero-sign">
-              <p class="eyebrow">PRIVATE TABLE · 私密牌局</p>
-              <h1 class="hero-title">今夜，<em>牌桌见</em>。</h1>
-              <div class="hero-decor" aria-hidden="true">
-                <span class="chip chip-red"></span>
-                <span class="chip chip-gold"></span>
-                <span class="chip chip-blue"></span>
-                <span class="chip chip-dark"></span>
-                <span class="hero-suit">♠</span>
+      <section class="view lobby" id="lounge-view">
+        <div class="lobby-inner">
+          <button class="player-card" type="button" id="player-card" aria-label="编辑昵称与头像">
+            <span class="pc-avatar" id="pc-avatar" aria-hidden="true"></span>
+            <span class="pc-text">
+              <span class="pc-name" id="pc-name">玩家</span>
+              <span class="pc-edit">换个样子</span>
+            </span>
+          </button>
+
+          <!-- 首页：两扇门 -->
+          <div class="lobby-home" id="lobby-home">
+            <div class="lobby-title">
+              <div class="title-fan" aria-hidden="true">
+                <span class="tf-card tf-1"></span><span class="tf-card tf-2"></span><span class="tf-card tf-3"></span>
               </div>
-              <div class="hero-cards" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
+              <h1>今夜，<em>牌桌见</em>。</h1>
+              <p>无限注德州扑克 · 朋友私局</p>
+            </div>
+            <div class="doors">
+              <button class="door door-host" type="button" data-sheet="host">
+                <span class="door-art" aria-hidden="true"><span class="door-chip c1"></span><span class="door-chip c2"></span><span class="door-chip c3"></span></span>
+                <span class="door-title">开一桌</span>
+                <span class="door-sub">你坐庄，发邀请码给朋友</span>
+              </button>
+              <button class="door door-join" type="button" data-sheet="join">
+                <span class="door-art" aria-hidden="true"><span class="door-card"></span><span class="door-card d2"></span></span>
+                <span class="door-title">入一桌</span>
+                <span class="door-sub">粘贴朋友发来的邀请码</span>
+              </button>
             </div>
           </div>
 
-          <div class="lounge-grid">
-            <form class="panel host-panel" id="host-form" novalidate>
-              <div class="panel-head">
-                <div>
-                  <p class="eyebrow">HOST</p>
-                  <h2>开一桌</h2>
-                </div>
-                <span class="panel-mark" aria-hidden="true">D</span>
-              </div>
+          <!-- 开桌 -->
+          <form class="sheet sheet-host" id="host-form" novalidate hidden>
+            <header class="sheet-head">
+              <button class="back" type="button" data-sheet="home" aria-label="返回">‹</button>
+              <h2>开一桌</h2>
+              <input class="sheet-name" id="host-name" maxlength="32" placeholder="周五牌局" autocomplete="off" aria-label="牌局名称">
+            </header>
 
-              <div class="field field-wide">
-                <label for="host-name">牌局名称</label>
-                <input class="input" id="host-name" name="name" maxlength="32" placeholder="周五牌局" autocomplete="off">
+            <div class="sheet-section">
+              <h3>盲注级别</h3>
+              <div class="stakes" id="stakes" role="radiogroup" aria-label="盲注级别">
+                <button class="stake" type="button" role="radio" data-stake="micro" data-sb="10" data-bb="20" data-buyin="4000">
+                  <span class="stake-tier">微注</span>
+                  <span class="stake-blinds">10 / 20</span>
+                  <span class="stake-buyin">带入 4,000</span>
+                  <span class="stake-value" data-stake-value></span>
+                </button>
+                <button class="stake" type="button" role="radio" data-stake="low" data-sb="25" data-bb="50" data-buyin="10000">
+                  <span class="stake-tier">小注</span>
+                  <span class="stake-blinds">25 / 50</span>
+                  <span class="stake-buyin">带入 10,000</span>
+                  <span class="stake-value" data-stake-value></span>
+                </button>
+                <button class="stake" type="button" role="radio" data-stake="mid" data-sb="100" data-bb="200" data-buyin="40000">
+                  <span class="stake-tier">中注</span>
+                  <span class="stake-blinds">100 / 200</span>
+                  <span class="stake-buyin">带入 40,000</span>
+                  <span class="stake-value" data-stake-value></span>
+                </button>
+                <button class="stake" type="button" role="radio" data-stake="high" data-sb="500" data-bb="1000" data-buyin="200000">
+                  <span class="stake-tier">高注</span>
+                  <span class="stake-blinds">500 / 1K</span>
+                  <span class="stake-buyin">带入 200K</span>
+                  <span class="stake-value" data-stake-value></span>
+                </button>
               </div>
+            </div>
 
-              <div class="field-grid">
-                <div class="field">
-                  <label for="host-sb">小盲 <span class="unit">筹码</span></label>
-                  <input class="input" id="host-sb" type="number" min="1" step="1" value="25" inputmode="numeric">
+            <div class="sheet-row">
+              <div class="sheet-section">
+                <h3>座位 <span class="seat-count" id="seat-count">6</span> 人</h3>
+                <div class="seat-picker">
+                  <button class="round-btn" type="button" data-seats-step="-1" aria-label="少一个座位">−</button>
+                  <div class="mini-table" id="mini-table" aria-hidden="true"></div>
+                  <button class="round-btn" type="button" data-seats-step="1" aria-label="多一个座位">+</button>
                 </div>
-                <div class="field">
-                  <label for="host-bb">大盲 <span class="unit">筹码</span></label>
-                  <input class="input" id="host-bb" type="number" min="2" step="1" value="50" inputmode="numeric">
+                <input type="hidden" id="host-seats" value="6">
+              </div>
+              <div class="sheet-section">
+                <h3>思考时间</h3>
+                <div class="pills" id="speed" role="radiogroup" aria-label="思考时间">
+                  <button class="pill" type="button" role="radio" data-seconds="15">快 · 15 秒</button>
+                  <button class="pill" type="button" role="radio" data-seconds="30">标准 · 30 秒</button>
+                  <button class="pill" type="button" role="radio" data-seconds="60">慢 · 60 秒</button>
                 </div>
-                <div class="field">
-                  <label for="host-ante">前注 <span class="unit">筹码</span></label>
-                  <input class="input" id="host-ante" type="number" min="0" step="1" value="0" inputmode="numeric">
-                </div>
-                <div class="field">
-                  <label for="host-chips">带入 <span class="unit">筹码</span></label>
-                  <input class="input" id="host-chips" type="number" min="1" step="1" value="10000" inputmode="numeric">
-                </div>
-                <div class="field">
-                  <label for="host-seats">座位</label>
-                  <select class="input" id="host-seats">
-                    <option value="2">2 人</option>
-                    <option value="3">3 人</option>
-                    <option value="4">4 人</option>
-                    <option value="5">5 人</option>
-                    <option value="6" selected>6 人</option>
-                    <option value="7">7 人</option>
-                    <option value="8">8 人</option>
-                    <option value="9">9 人</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="host-seconds">行动 / 秒</label>
-                  <input class="input" id="host-seconds" type="number" min="10" max="180" step="5" value="30" inputmode="numeric">
-                </div>
-                <div class="field">
-                  <label for="host-unit">结算单位</label>
+              </div>
+            </div>
+
+            <details class="house-rules">
+              <summary>桌规 <span class="muted" id="rules-summary"></span></summary>
+              <div class="rules-grid">
+                <label class="rfield"><span>小盲</span><input class="input" id="host-sb" type="number" min="1" step="1" value="25" inputmode="numeric"></label>
+                <label class="rfield"><span>大盲</span><input class="input" id="host-bb" type="number" min="2" step="1" value="50" inputmode="numeric"></label>
+                <label class="rfield"><span>前注</span><input class="input" id="host-ante" type="number" min="0" step="1" value="0" inputmode="numeric"></label>
+                <label class="rfield"><span>带入筹码</span><input class="input" id="host-chips" type="number" min="1" step="1" value="10000" inputmode="numeric"></label>
+                <label class="rfield"><span>思考秒数</span><input class="input" id="host-seconds" type="number" min="10" max="180" step="5" value="30" inputmode="numeric"></label>
+                <label class="rfield"><span>结算单位</span>
                   <select class="input" id="host-unit">
                     <option value="cost">金额（USD）</option>
                     <option value="tokens">tokens</option>
                   </select>
-                </div>
-                <div class="field">
-                  <label for="host-chip-value">筹码价值</label>
-                  <input class="input" id="host-chip-value" type="number" min="0.0001" step="0.0001" value="0.0005" inputmode="decimal">
-                </div>
+                </label>
+                <label class="rfield rfield-wide"><span>1 筹码价值</span><input class="input" id="host-chip-value" type="number" min="0.0001" step="0.0001" value="0.0005" inputmode="decimal"></label>
               </div>
+              <p class="hint" id="host-unit-hint"></p>
+            </details>
 
-              <p class="hint" id="host-unit-hint">1 筹码 = $0.0005 · 10,000 筹码 ≈ $5.00</p>
+            <button class="cta" type="submit" id="host-submit" data-pending-key="host">
+              <span class="cta-main">开桌</span>
+              <span class="cta-sub" id="host-cta-sub"></span>
+            </button>
+          </form>
 
-              <div class="panel-foot">
-                <button class="btn btn-primary btn-block" type="submit" id="host-submit" data-pending-key="host">创建牌桌</button>
-              </div>
-            </form>
-
-            <div class="lounge-side">
-              <form class="panel join-panel" id="join-form" novalidate>
-                <div class="panel-head">
-                  <div>
-                    <p class="eyebrow">JOIN</p>
-                    <h2>入一桌</h2>
-                  </div>
-                  <span class="panel-mark panel-mark--soft" aria-hidden="true">♣</span>
-                </div>
-                <div class="field field-wide">
-                  <label for="join-code">粘贴邀请码</label>
-                  <textarea class="input textarea" id="join-code" rows="3" placeholder="POKER1.eyJ2Ijox…" spellcheck="false"></textarea>
-                </div>
-                <div class="panel-foot">
-                  <button class="btn btn-primary btn-block" type="submit" id="join-submit" data-pending-key="join">加入牌桌</button>
-                </div>
-              </form>
-
-              <form class="panel profile-panel" id="lounge-profile-form" novalidate>
-                <div class="panel-head panel-head--tight">
-                  <div>
-                    <p class="eyebrow">PROFILE</p>
-                    <h2>你的样子</h2>
-                  </div>
-                </div>
-                <div class="field">
-                  <label for="lounge-name">昵称</label>
-                  <input class="input" id="lounge-name" maxlength="20" autocomplete="nickname">
-                </div>
-                <div class="field">
-                  <span class="label">头像</span>
-                  <div class="avatar-picker" id="lounge-avatars" data-picker="lounge" role="group" aria-label="选择头像">
-                    <button class="avatar-option" type="button" data-avatar="🦊" aria-label="狐狸">🦊</button>
-                    <button class="avatar-option" type="button" data-avatar="🐼" aria-label="熊猫">🐼</button>
-                    <button class="avatar-option" type="button" data-avatar="🐯" aria-label="老虎">🐯</button>
-                    <button class="avatar-option" type="button" data-avatar="🐺" aria-label="狼">🐺</button>
-                    <button class="avatar-option" type="button" data-avatar="🦉" aria-label="猫头鹰">🦉</button>
-                    <button class="avatar-option" type="button" data-avatar="🐙" aria-label="章鱼">🐙</button>
-                    <button class="avatar-option" type="button" data-avatar="🦄" aria-label="独角兽">🦄</button>
-                    <button class="avatar-option" type="button" data-avatar="🐱" aria-label="猫">🐱</button>
-                  </div>
-                </div>
-                <div class="field">
-                  <label for="lounge-gateway">我的网关地址</label>
-                  <input class="input" id="lounge-gateway" placeholder="https://…ts.net:8444" spellcheck="false" autocomplete="url">
-                </div>
-                <div class="panel-foot">
-                  <button class="btn btn-outline btn-block" type="submit" data-pending-key="profile">保存资料</button>
-                </div>
-              </form>
+          <!-- 入桌 -->
+          <form class="sheet sheet-join" id="join-form" novalidate hidden>
+            <header class="sheet-head">
+              <button class="back" type="button" data-sheet="home" aria-label="返回">‹</button>
+              <h2>入一桌</h2>
+            </header>
+            <div class="ticket">
+              <span class="ticket-stub" aria-hidden="true">ADMIT<br>ONE</span>
+              <label class="ticket-body" for="join-code">
+                <span class="ticket-label">邀请码</span>
+                <textarea class="ticket-code" id="join-code" rows="3" placeholder="POKER1.eyJ2Ijox…" spellcheck="false"></textarea>
+              </label>
             </div>
-          </div>
+            <p class="hint">邀请码是入场券，里面带着牌桌密钥。双方需要在同一个 Tailscale 网络里。</p>
+            <button class="cta cta-red" type="submit" id="join-submit" data-pending-key="join">
+              <span class="cta-main">入座</span>
+            </button>
+          </form>
+
+          <!-- 换个样子 -->
+          <form class="sheet sheet-profile" id="lounge-profile-form" novalidate hidden>
+            <header class="sheet-head">
+              <button class="back" type="button" data-sheet="home" aria-label="返回">‹</button>
+              <h2>换个样子</h2>
+            </header>
+            <div class="avatar-stage">
+              <div class="avatar-hero" id="avatar-hero" aria-hidden="true"></div>
+              <input class="name-input" id="lounge-name" maxlength="20" autocomplete="nickname" placeholder="你的昵称" aria-label="昵称">
+            </div>
+            <div class="avatar-picker avatar-picker--big" data-picker="lounge" role="group" aria-label="选择头像"></div>
+            <button class="cta" type="submit" data-pending-key="profile"><span class="cta-main">就这样</span></button>
+          </form>
         </div>
       </section>
 
       <!-- ============================== 牌桌 ============================== -->
       <section class="view table-view" id="table-view" hidden>
-        <div class="table-stage" id="table-stage">
-          <div class="felt" aria-hidden="true">
-            <span class="felt-ring"></span>
-            <span class="felt-mark" aria-hidden="true">♠</span>
-          </div>
+        <div class="stage" id="stage">
+          <div class="table" id="table">
+            <div class="rail" aria-hidden="true"></div>
+            <div class="felt" aria-hidden="true"><span class="felt-logo">♠</span></div>
 
-          <div class="table-center">
-            <div class="pot-block">
-              <div class="pot-main">
-                <span class="pot-label">底池</span>
-                <strong class="pot-amount" id="pot-amount">0</strong>
-                <span class="pot-fiat" id="pot-fiat"></span>
+            <div class="center">
+              <div class="pot" id="pot" hidden>
+                <div class="pot-chips" id="pot-chips" aria-hidden="true"></div>
+                <div class="pot-text">
+                  <span class="pot-label">底池</span>
+                  <strong class="pot-amount" id="pot-amount">0</strong>
+                </div>
+                <div class="side-pots" id="pot-side"></div>
               </div>
-              <div class="pot-side" id="pot-side"></div>
+              <div class="board" id="board" aria-label="公共牌"></div>
+              <div class="center-note" id="center-note"></div>
             </div>
-            <div class="board" id="board" aria-label="公共牌"></div>
-            <div class="center-meta" id="hand-meta"></div>
-            <div class="turn-hint" id="turn-hint"></div>
-          </div>
 
-          <div class="seats" id="seats"></div>
+            <div class="bets" id="bets" aria-hidden="true"></div>
+            <button class="mybet" type="button" id="mybet" hidden></button>
+            <button class="knock" type="button" id="knock" hidden><span class="knock-ring" aria-hidden="true"></span><span class="knock-text">敲桌 · 过牌</span></button>
+            <div class="dealer-chip" id="dealer-chip" aria-label="庄家" hidden>D</div>
+            <div class="seats" id="seats"></div>
+            <div class="win-banner" id="win-banner" hidden></div>
+          </div>
+          <div class="fx" id="fx" aria-hidden="true"></div>
         </div>
 
-        <div class="action-bar" id="action-bar"></div>
+        <aside class="dock" id="dock" aria-label="牌桌记录">
+          <div class="dock-head">
+            <span>牌桌记录</span>
+            <button class="dock-close" type="button" id="dock-close" aria-label="收起">×</button>
+          </div>
+          <ol class="log-list" id="log-list"></ol>
+          <form class="chat-form" id="chat-form" novalidate>
+            <label class="sr-only" for="chat-text">说点什么</label>
+            <input class="input" id="chat-text" maxlength="120" placeholder="说点什么…" autocomplete="off">
+            <button class="chat-send" type="submit" data-pending-key="chat" aria-label="发送">↵</button>
+          </form>
+        </aside>
+
+        <div class="hud" id="action-bar"></div>
       </section>
 
       <!-- ============================== 结算 ============================== -->
-      <section class="view settlement-view" id="settlement-view" hidden>
-        <div class="settle-wrap">
-          <div class="settle-head">
-            <div class="settle-titleblock">
-              <div class="settle-crest" aria-hidden="true">♠</div>
-              <div>
-                <p class="eyebrow">SETTLEMENT</p>
-                <h1 class="settle-title">牌局结算</h1>
-                <p class="settle-sub" id="settle-sub"></p>
+      <section class="view settle" id="settlement-view" hidden>
+        <div class="settle-inner">
+          <header class="settle-head">
+            <p class="eyebrow">终局</p>
+            <h1 class="settle-title" id="settle-title">今夜战绩</h1>
+            <p class="settle-sub" id="settle-sub"></p>
+          </header>
+
+          <div class="podium" id="podium"></div>
+          <ol class="ranks" id="ranks"></ol>
+
+          <section class="ledger">
+            <div class="ledger-head">
+              <h2>账单 <span class="muted" id="ledger-count"></span></h2>
+              <div class="ledger-actions">
+                <button class="btn btn-primary" type="button" id="settle-issue-all" data-pending-key="settle-issue-all" hidden>一键签发</button>
+                <button class="btn btn-primary" type="button" id="settle-verify-all" data-pending-key="settle-verify-all" hidden>一键验证</button>
+                <button class="btn btn-ghost" type="button" id="settle-back">回到牌桌</button>
               </div>
             </div>
-            <div class="settle-actions">
-              <button class="btn btn-ghost" type="button" id="settle-back">返回牌桌</button>
-              <button class="btn btn-primary" type="button" id="settle-issue-all" data-pending-key="settle-issue-all" hidden>一键签发</button>
-              <button class="btn btn-primary" type="button" id="settle-verify-all" data-pending-key="settle-verify-all" hidden>一键验证</button>
-            </div>
-          </div>
-
-          <div class="settle-summary" id="settle-summary"></div>
-          <div class="settle-grid" id="settle-cards"></div>
-
+            <div class="bills" id="settle-cards"></div>
+          </section>
         </div>
       </section>
     </main>
@@ -239,41 +268,33 @@
   <!-- ============================== 弹层 ============================== -->
   <dialog class="modal" id="modal-invite" aria-labelledby="invite-title">
     <div class="modal-head">
-      <div>
-        <p class="eyebrow">INVITE</p>
-        <h2 id="invite-title">邀请玩家</h2>
-      </div>
+      <h2 id="invite-title">邀请朋友入座</h2>
       <button class="icon-btn" type="button" data-close="invite" aria-label="关闭">×</button>
     </div>
     <div class="modal-body">
-      <div class="field">
-        <label for="invite-code">邀请码</label>
-        <textarea class="input textarea code-area" id="invite-code" rows="3" readonly spellcheck="false"></textarea>
-        <button class="btn btn-outline btn-sm mt" type="button" id="copy-code">复制邀请码</button>
+      <div class="ticket ticket--show">
+        <span class="ticket-stub" aria-hidden="true">ADMIT<br>ONE</span>
+        <div class="ticket-body">
+          <span class="ticket-label">邀请码</span>
+          <textarea class="ticket-code" id="invite-code" rows="3" readonly spellcheck="false"></textarea>
+        </div>
       </div>
-      <div class="field">
-        <label for="invite-direct">直连地址（调试用，不是页面）</label>
+      <button class="cta" type="button" id="copy-code"><span class="cta-main">复制邀请码</span></button>
+      <p class="hint">发给朋友，让他们在「入一桌」粘贴。邀请码里带着牌桌密钥，只发给这桌人。</p>
+      <details class="fine-print">
+        <summary>直连地址（调试用）</summary>
         <div class="input-row">
           <input class="input" id="invite-direct" readonly spellcheck="false">
-          <button class="btn btn-outline btn-sm" type="button" id="copy-direct">复制</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="copy-direct">复制</button>
         </div>
-      </div>
-      <div class="notice-box">
-        <span class="notice-icon" aria-hidden="true">♠</span>
-        <div>
-          <p>把邀请码发给朋友，让他们在「入一桌」粘贴。双方都需要在同一个 Tailscale 网络里。</p>
-          <p class="muted" id="invite-served"></p>
-        </div>
-      </div>
+        <p class="muted" id="invite-served"></p>
+      </details>
     </div>
   </dialog>
 
   <dialog class="modal modal-wide" id="modal-settings" aria-labelledby="settings-title">
     <div class="modal-head">
-      <div>
-        <p class="eyebrow">SETTINGS</p>
-        <h2 id="settings-title">设置</h2>
-      </div>
+      <h2 id="settings-title">设置</h2>
       <button class="icon-btn" type="button" data-close="settings" aria-label="关闭">×</button>
     </div>
     <div class="modal-body settings-body">
@@ -281,36 +302,23 @@
         <h3>资料</h3>
         <form id="settings-profile-form" novalidate>
           <div class="settings-grid">
-            <div class="field">
-              <label for="settings-name">昵称</label>
-              <input class="input" id="settings-name" maxlength="20" autocomplete="nickname">
-            </div>
-            <div class="field">
-              <label for="settings-gateway">网关地址</label>
-              <input class="input" id="settings-gateway" placeholder="https://…ts.net:8444" spellcheck="false" autocomplete="url">
-            </div>
+            <label class="field"><span class="label">昵称</span>
+              <input class="input" id="settings-name" maxlength="20" autocomplete="nickname"></label>
+            <label class="field"><span class="label">我的网关地址</span>
+              <input class="input" id="settings-gateway" placeholder="https://…ts.net:8444" spellcheck="false" autocomplete="url"></label>
           </div>
           <div class="field">
             <span class="label">头像</span>
-            <div class="avatar-picker" id="settings-avatars" data-picker="settings" role="group" aria-label="选择头像">
-              <button class="avatar-option" type="button" data-avatar="🦊" aria-label="狐狸">🦊</button>
-              <button class="avatar-option" type="button" data-avatar="🐼" aria-label="熊猫">🐼</button>
-              <button class="avatar-option" type="button" data-avatar="🐯" aria-label="老虎">🐯</button>
-              <button class="avatar-option" type="button" data-avatar="🐺" aria-label="狼">🐺</button>
-              <button class="avatar-option" type="button" data-avatar="🦉" aria-label="猫头鹰">🦉</button>
-              <button class="avatar-option" type="button" data-avatar="🐙" aria-label="章鱼">🐙</button>
-              <button class="avatar-option" type="button" data-avatar="🦄" aria-label="独角兽">🦄</button>
-              <button class="avatar-option" type="button" data-avatar="🐱" aria-label="猫">🐱</button>
-            </div>
+            <div class="avatar-picker" data-picker="settings" role="group" aria-label="选择头像"></div>
           </div>
           <div class="field">
-            <span class="label">牌面皮肤</span>
-            <div class="skin-choice" role="group" aria-label="牌面皮肤">
+            <span class="label">皮肤</span>
+            <div class="skin-choice" role="group" aria-label="皮肤">
               <button class="skin-option" type="button" data-skin-choice="gilded">
-                <strong>鎏金象牙</strong><small>ChatGPT · 经典点阵</small>
+                <strong>鎏金象牙</strong><small>经典点阵牌面</small>
               </button>
               <button class="skin-option" type="button" data-skin-choice="saintdenis">
-                <strong>圣丹尼</strong><small>Gemini · 大牌面</small>
+                <strong>圣丹尼</strong><small>大牌面 · 蜡封花色</small>
               </button>
             </div>
           </div>
@@ -352,14 +360,10 @@
         <h3>验证对方的 key</h3>
         <form id="verify-form" novalidate>
           <div class="settings-grid">
-            <div class="field">
-              <label for="verify-url">网关地址</label>
-              <input class="input" id="verify-url" placeholder="https://…ts.net:8444" spellcheck="false">
-            </div>
-            <div class="field">
-              <label for="verify-key">key</label>
-              <input class="input" id="verify-key" placeholder="sk-…" spellcheck="false" autocomplete="off">
-            </div>
+            <label class="field"><span class="label">网关地址</span>
+              <input class="input" id="verify-url" placeholder="https://…ts.net:8444" spellcheck="false"></label>
+            <label class="field"><span class="label">key</span>
+              <input class="input" id="verify-key" placeholder="sk-…" spellcheck="false" autocomplete="off"></label>
           </div>
           <div class="settings-line">
             <p class="inline-status" id="verify-status" aria-live="polite"></p>
@@ -370,30 +374,9 @@
     </div>
   </dialog>
 
-  <dialog class="modal modal-wide" id="modal-log" aria-labelledby="log-title">
-    <div class="modal-head">
-      <div>
-        <p class="eyebrow">TABLE LOG</p>
-        <h2 id="log-title">牌桌日志</h2>
-      </div>
-      <button class="icon-btn" type="button" data-close="log" aria-label="关闭">×</button>
-    </div>
-    <div class="modal-body">
-      <ol class="log-list" id="log-list"></ol>
-      <form class="chat-form" id="chat-form" novalidate>
-        <label class="sr-only" for="chat-text">说点什么</label>
-        <input class="input" id="chat-text" maxlength="120" placeholder="说点什么…" autocomplete="off">
-        <button class="btn btn-primary btn-sm" type="submit" data-pending-key="chat">发送</button>
-      </form>
-    </div>
-  </dialog>
-
   <dialog class="modal modal-confirm" id="modal-confirm" aria-labelledby="confirm-title">
     <div class="modal-head">
-      <div>
-        <p class="eyebrow">CONFIRM</p>
-        <h2 id="confirm-title">确认</h2>
-      </div>
+      <h2 id="confirm-title">确认</h2>
     </div>
     <div class="modal-body">
       <p class="confirm-copy" id="confirm-text"></p>

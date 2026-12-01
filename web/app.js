@@ -1,44 +1,38 @@
 import { cardEl, cardBack, emptyCard } from "./cards.js";
 import { applySkin, getSkin, skinAsset, SKINS } from "./skins.js";
+import { best } from "./handeval.js";
+import { createFx } from "./fx.js";
+import {
+  $,
+  $$,
+  AVATARS,
+  avatarKey,
+  avatarOf,
+  chipDenoms,
+  clampInt,
+  esc,
+  fiatFromChips,
+  fmtChips,
+  formatAmount,
+  formatClock,
+  formatExpiry,
+  formatUptime,
+  parseWinners,
+  reducedMotion,
+  shortChips,
+  stackHeight,
+  trimNumber,
+} from "./util.js";
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.get("demo") === "1";
 const LOCAL_TOKEN = document.querySelector('meta[name="magpie-poker-token"]')?.content || "";
-const AVATAR_ALIASES = {
-  fox: "🦊",
-  panda: "🐼",
-  tiger: "🐯",
-  frog: "🐸",
-  wolf: "🐺",
-  owl: "🦉",
-  octopus: "🐙",
-  unicorn: "🦄",
-  cat: "🐱",
-};
-const AVATAR_KEYS = {
-  "🦊": "fox",
-  "🐼": "panda",
-  "🐯": "tiger",
-  "🐸": "frog",
-  "🐺": "wolf",
-  "🦉": "owl",
-  "🐙": "octopus",
-  "🦄": "unicorn",
-  "🐱": "cat",
-  fox: "fox",
-  panda: "panda",
-  tiger: "tiger",
-  frog: "frog",
-  wolf: "wolf",
-  owl: "owl",
-  octopus: "octopus",
-  unicorn: "unicorn",
-  cat: "cat",
-};
-const DIALOG_IDS = { invite: "modal-invite", settings: "modal-settings", log: "modal-log", confirm: "modal-confirm" };
+const DIALOG_IDS = { invite: "modal-invite", settings: "modal-settings", confirm: "modal-confirm" };
+const NARROW = matchMedia("(max-width: 760px)");
 
 let state = null;
 let view = "lounge";
+let sheet = "home";
 let selectedAvatar = "🦊";
 let avatarTouched = false;
 let pending = new Set();
@@ -48,14 +42,24 @@ let rebuyOpen = false;
 let keysInfo = null;
 let tailscaleInfo = null;
 let healthInfo = null;
-let demoBase = null;
-let demoSettlementData = null;
-let demoBotTimer = null;
-let demoBotBudget = 0;
 let confirmResolve = null;
+let demo = null;
+let dockOpen = !NARROW.matches;
+let push = 0;
+let pushKey = "";
+let preAction = null;
+let preTimer = null;
+let bannerTimer = null;
+let settledKey = "";
+let turnShownAt = 0;
 
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+// Render memo + previous-frame snapshot for motion.
+const memo = new Map();
+let prev = null;
+const pops = new Map(); // seatId -> { text, kind, at }
+const wins = new Map(); // seatId -> { amount, at }
+
+let fx = null;
 
 /* ============================== boot ============================== */
 
@@ -67,55 +71,58 @@ async function boot() {
   try {
     saved = localStorage.getItem("poker-skin") || "gilded";
   } catch {
-    /* private mode */
+    /* sandboxed */
   }
   applySkin(requested === "saintdenis" || requested === "gilded" ? requested : saved);
-  document.documentElement.classList.add("use-art");
-  tagAvatarOptions();
+  fx = createFx($("#stage"), $("#fx"));
+  buildAvatarPickers();
   updateSkinButtons();
   bindTopbar();
   bindLounge();
-  bindActionBar();
+  bindHud();
+  bindTable();
   bindDialogs();
   bindKeyboard();
-  startClock();
+  window.setInterval(updateClock, 200);
+  NARROW.addEventListener?.("change", () => {
+    memo.clear();
+    render();
+  });
+  window.addEventListener("resize", () => {
+    memo.delete("bets");
+    memo.delete("dealer");
+  });
 
   if (DEMO) {
     try {
-      const mod = await import("./demo-state.js");
-      demoBase = structuredClone(mod.demoState);
-      demoSettlementData = structuredClone(mod.demoSettlement);
-      state = structuredClone(demoBase);
-      if (params.get("seats") === "9" && state.table) {
-        state.table.config.maxSeats = 9;
-      }
-      if (params.get("settle") === "1" && state.table) {
-        state.table.phase = "ended";
-        state.table.toAct = null;
-        state.table.deadline = null;
-        state.table.me.legal = null;
-        state.table.settlement = structuredClone(mod.demoSettlement);
-      }
-      resetDemoDeadline(state.table);
+      const mod = await import("./demo.js");
+      demo = mod.createDemo({
+        params,
+        getState: () => state,
+        changed: () => applyState(state),
+        toast,
+      });
+      state = demo.boot();
       selectedAvatar = avatarOf(state.profile?.avatar);
-      setConnection("demo", "演示模式");
-      view = state.table?.settlement ? "settlement" : "table";
+      setConnection("demo", "演示");
+      view = state.table?.settlement ? "settlement" : state.table ? "table" : "lounge";
+      settledKey = state.table?.settlement ? "demo" : "";
       render();
     } catch (error) {
-      setConnection("error", "示例加载失败");
+      setConnection("error", "演示加载失败");
       view = "lounge";
       render();
-      toast(`示例状态加载失败：${error.message}`, "error");
+      toast(`演示加载失败：${error.message}`, "error");
     }
     return;
   }
 
   try {
-    const next = await request("/api/state");
-    state = next;
+    state = await request("/api/state");
     selectedAvatar = avatarOf(state.profile?.avatar);
     setConnection("open", "已连接");
     view = state.table ? (state.table.settlement ? "settlement" : "table") : "lounge";
+    settledKey = state.table?.settlement ? String(state.table.settlement.at || "1") : "";
     render();
   } catch (error) {
     setConnection("error", "未连接");
@@ -130,7 +137,7 @@ function connectEvents() {
   let events;
   try {
     events = new EventSource(`/api/events?token=${encodeURIComponent(LOCAL_TOKEN)}`);
-  } catch (error) {
+  } catch {
     setConnection("error", "连接失败");
     return;
   }
@@ -160,7 +167,6 @@ function connectEvents() {
 
 function applyState(next) {
   if (!next || typeof next !== "object") return;
-  const previousTable = state?.table;
   state = next;
   awaitingState = false;
   if (state.mode === "guest" && state.connection) {
@@ -170,14 +176,18 @@ function applyState(next) {
     else if (status === "offline" || status === "closed") setConnection("error", "主机已断开");
   }
   if (state.profile && !avatarTouched) selectedAvatar = avatarOf(state.profile.avatar);
+  const settlement = state.table?.settlement;
+  const key = settlement ? String(settlement.at || "1") : "";
   if (!state.table) {
     view = "lounge";
-  } else if (state.table.settlement && !previousTable?.settlement) {
+  } else if (key && key !== settledKey) {
     view = "settlement";
   } else if (view === "lounge") {
     view = "table";
   }
+  settledKey = key;
   render();
+  schedulePreAction();
 }
 
 /* ============================== rendering ============================== */
@@ -185,21 +195,19 @@ function applyState(next) {
 function render() {
   const table = state?.table || null;
   if (!table) view = "lounge";
-  if (table && view === "lounge") view = "table";
   if (view === "settlement" && !table?.settlement) view = "table";
-  if (view === "table" && !table) view = "lounge";
 
+  $("#app").dataset.view = view;
+  $("#app").classList.toggle("dock-hidden", !dockOpen);
   $("#lounge-view").hidden = view !== "lounge";
-  $("#table-view").hidden = view !== "table" || !table;
-  $("#settlement-view").hidden = view !== "settlement" || !table;
+  $("#table-view").hidden = view !== "table";
+  $("#settlement-view").hidden = view !== "settlement";
 
   renderTopbar();
-  renderLounge();
-  if (table) {
-    renderTable();
-    if (view === "settlement") renderSettlement();
-  }
-  if ($("#modal-log")?.open) renderLogs();
+  if (view === "lounge") renderLounge();
+  if (table && view === "table") renderTable();
+  else prev = snapshot(table);
+  if (table && view === "settlement") renderSettlement();
   if ($("#modal-invite")?.open && table?.invite) showInvite(table.invite);
   applyPending();
   updateClock();
@@ -207,436 +215,1082 @@ function render() {
 
 function renderTopbar() {
   const table = state?.table;
-  const meta = $("#top-table");
-  const parts = [];
+  $("#table-plate").hidden = !table;
   if (table) {
-    parts.push(`<span class="meta-strong">${esc(table.name || "牌桌")}</span>`);
-    parts.push(`<span class="meta-sep">·</span>`);
-    parts.push(`<span>第 ${esc(table.handNo ?? 0)} 手</span>`);
-    parts.push(`<span class="meta-sep meta-hide">·</span>`);
-    parts.push(`<span class="meta-hide">盲注 ${fmtChips(table.config?.smallBlind)} / ${fmtChips(table.config?.bigBlind)}</span>`);
-    const players = Array.isArray(table.seats) ? table.seats.length : 0;
-    const maxSeats = Number(table.config?.maxSeats) || players;
-    parts.push(`<span class="meta-pill">${players}${maxSeats > players ? ` / ${maxSeats}` : ""} 人</span>`);
-    if (DEMO) parts.push(`<span class="meta-pill">演示</span>`);
-  } else if (DEMO) {
-    parts.push(`<span class="meta-pill">演示</span>`);
+    const c = table.config || {};
+    $("#plate-name").textContent = table.name || "牌桌";
+    $("#plate-stakes").textContent =
+      `${fmtChips(c.smallBlind)}/${fmtChips(c.bigBlind)}` + (Number(c.ante) > 0 ? ` · 前注 ${fmtChips(c.ante)}` : "");
+    $("#plate-hand").textContent = Number(table.handNo) > 0 ? `第 ${table.handNo} 手` : "未开局";
   }
-  meta.innerHTML = parts.join("");
-
   const hasTable = Boolean(table);
-  $("#btn-invite").hidden = !(hasTable && (table.invite || lastInvite));
-  $("#btn-log").hidden = !hasTable;
+  $("#btn-invite").hidden = !(hasTable && (table.invite || lastInvite) && table.phase !== "ended");
+  $("#btn-log").hidden = !(hasTable && view === "table");
+  $("#btn-log").classList.toggle("is-on", dockOpen);
   $("#btn-leave").hidden = !hasTable;
-  $("#btn-settlement").hidden = !table?.settlement;
+  $("#btn-settlement").hidden = !(table?.settlement && view !== "settlement");
   $("#btn-end").hidden = !(table && state?.me?.isHost && table.phase !== "ended" && table.phase !== "hand");
-
   document.title = table ? `${table.name || "牌桌"} · 德州扑克` : "德州扑克 · 牌桌";
 }
 
+/* ============================== lobby ============================== */
+
 function renderLounge() {
   const profile = state?.profile || {};
+  $("#pc-name").textContent = profile.name || "无名玩家";
+  paintAvatar($("#pc-avatar"), profile.avatar);
   setUnlessActive("#lounge-name", profile.name || "");
-  setUnlessActive("#lounge-gateway", profile.gatewayUrl || "");
-
   const hostName = $("#host-name");
-  if (hostName && !hostName.value) {
-    hostName.value = profile.name ? `${profile.name}的牌局` : "周五牌局";
-  }
-  updateUnitHint();
+  if (hostName && !hostName.value) hostName.value = profile.name ? `${profile.name}的牌局` : "周五牌局";
+
+  $("#lobby-home").hidden = sheet !== "home";
+  $("#host-form").hidden = sheet !== "host";
+  $("#join-form").hidden = sheet !== "join";
+  $("#lounge-profile-form").hidden = sheet !== "profile";
+  if (sheet === "profile") paintAvatar($("#avatar-hero"), selectedAvatar);
+  if (sheet === "host") syncHostForm();
   applyAvatarSelection();
 }
 
-function renderTable() {
-  const table = state?.table;
-  if (!table) return;
-  const myId = table.me?.id || state.me?.id;
-  const mySeatIndex = Number(table.me?.seat ?? state.me?.seat ?? 0);
-  const seats = Array.isArray(table.seats) ? table.seats : [];
-  const maxSeats = clampInt(Number(table.config?.maxSeats) || 9, 2, 9);
-
-  renderSeats(table, seats, myId, mySeatIndex, maxSeats);
-  renderBoard(table);
-  renderPot(table);
-  renderCenterMeta(table, myId);
-  renderActionBar(table, myId);
+function setSheet(next) {
+  sheet = next;
+  renderLounge();
+  if (next === "join") $("#join-code")?.focus();
+  if (next === "profile") $("#lounge-name")?.focus();
+  $("#lounge-view").scrollTop = 0;
 }
 
-function renderSeats(table, seats, myId, mySeatIndex, maxSeats) {
+function syncHostForm() {
+  const sb = Number($("#host-sb").value);
+  const bb = Number($("#host-bb").value);
+  const chips = Number($("#host-chips").value);
+  const seats = clampInt(Number($("#host-seats").value) || 6, 2, 9);
+  const seconds = Number($("#host-seconds").value);
+  const config = hostConfigPreview();
+
+  for (const tile of $$(".stake")) {
+    const on = Number(tile.dataset.sb) === sb && Number(tile.dataset.bb) === bb && Number(tile.dataset.buyin) === chips;
+    tile.classList.toggle("is-selected", on);
+    tile.setAttribute("aria-checked", on ? "true" : "false");
+    const value = $("[data-stake-value]", tile);
+    if (value) value.textContent = fiatFromChips(Number(tile.dataset.buyin), config).replace("≈ ", "≈");
+  }
+  for (const pill of $$("#speed .pill")) {
+    const on = Number(pill.dataset.seconds) === seconds;
+    pill.classList.toggle("is-selected", on);
+    pill.setAttribute("aria-checked", on ? "true" : "false");
+  }
+
+  $("#seat-count").textContent = String(seats);
+  const mini = $("#mini-table");
+  if (mini && mini.childElementCount !== seats) {
+    mini.textContent = "";
+    for (let i = 0; i < seats; i += 1) {
+      const a = Math.PI / 2 + (i * 2 * Math.PI) / seats;
+      const dot = document.createElement("span");
+      dot.className = `mini-seat${i === 0 ? " is-host" : ""}`;
+      dot.style.left = `${50 + Math.cos(a) * 44}%`;
+      dot.style.top = `${50 + Math.sin(a) * 40}%`;
+      dot.style.animationDelay = `${i * 25}ms`;
+      mini.append(dot);
+    }
+  }
+  $$("[data-seats-step]").forEach((b) => {
+    b.disabled = (b.dataset.seatsStep === "-1" && seats <= 2) || (b.dataset.seatsStep === "1" && seats >= 9);
+  });
+
+  const ante = Number($("#host-ante").value) || 0;
+  $("#rules-summary").textContent =
+    `${fmtChips(sb)}/${fmtChips(bb)}${ante ? ` 前注 ${fmtChips(ante)}` : ""} · 带入 ${fmtChips(chips)} · ${seconds} 秒 · ` +
+    (config.unit === "tokens" ? `1 筹码 = ${trimNumber(config.chipValue)} tokens` : `1 筹码 = $${trimNumber(config.chipValue)}`);
+  updateUnitHint();
+  $("#host-cta-sub").textContent = `${seats} 人桌 · 盲注 ${fmtChips(sb)}/${fmtChips(bb)} · 带入 ${fmtChips(chips)} ${fiatFromChips(chips, config)}`;
+}
+
+function hostConfigPreview() {
+  const unit = $("#host-unit").value === "tokens" ? "tokens" : "cost";
+  return {
+    unit,
+    chipValue: Number($("#host-chip-value").value) || 0,
+    currency: unit === "tokens" ? "TOKENS" : "USD",
+  };
+}
+
+function updateUnitHint() {
+  const hint = $("#host-unit-hint");
+  if (!hint) return;
+  const unit = $("#host-unit").value;
+  const chipValue = Number($("#host-chip-value").value) || 0;
+  const chips = Number($("#host-chips").value) || 10000;
+  const sample = chips * chipValue;
+  hint.textContent =
+    unit === "tokens"
+      ? `1 筹码 = ${trimNumber(chipValue)} tokens · ${fmtChips(chips)} 筹码 ≈ ${trimNumber(sample)} tokens。输家用 magpie gateway key 结算。`
+      : `1 筹码 = $${trimNumber(chipValue)} · ${fmtChips(chips)} 筹码 ≈ $${sample.toFixed(2)}。输家用 magpie gateway key 结算。`;
+}
+
+/* ============================== table ============================== */
+
+function tableContext() {
+  const table = state.table;
+  const seats = Array.isArray(table.seats) ? table.seats : [];
+  const myId = table.me?.id || state.me?.id;
+  const maxSeats = clampInt(Number(table.config?.maxSeats) || 9, 2, 9);
+  const meSeat = seats.find((s) => s.id === myId || s.isMe);
+  const meIndex = clampInt(Number(meSeat?.seat ?? table.me?.seat ?? state.me?.seat ?? 0), 0, maxSeats - 1);
+  const showdown = table.phase === "showdown" || table.phase === "ended" ? table.showdown : null;
+  const winners = new Set();
+  if (showdown) {
+    for (const pot of showdown.pots || []) for (const id of parseWinners(pot.winners)) winners.add(id);
+    for (const r of showdown.revealed || []) if (Number(r.won) > 0) winners.add(r.id);
+  }
+  const board = Array.isArray(table.board) ? table.board : [];
+  const bets = seats.reduce((sum, s) => sum + (Number(s.bet) || 0), 0);
+  return {
+    table,
+    seats,
+    myId,
+    meSeat,
+    maxSeats,
+    meIndex,
+    showdown,
+    winners,
+    board,
+    bets,
+    portrait: NARROW.matches,
+    layout: layoutFor(maxSeats, meIndex, NARROW.matches),
+  };
+}
+
+function layoutFor(maxSeats, meIndex, portrait) {
+  const out = [];
+  const rx = portrait ? 47 : 48.5;
+  const ry = portrait ? 47.5 : 46.5;
+  const bx = portrait ? 19 : 31;
+  const by = portrait ? 33 : 27;
+  for (let index = 0; index < maxSeats; index += 1) {
+    const rel = (index - meIndex + maxSeats) % maxSeats;
+    const a = Math.PI / 2 + (rel * 2 * Math.PI) / maxSeats;
+    const pos = {
+      rel,
+      x: 50 + Math.cos(a) * rx,
+      y: 50 + Math.sin(a) * ry,
+      bx: 50 + Math.cos(a) * bx,
+      by: 50 + Math.sin(a) * by,
+      dx: 50 + Math.cos(a - 0.36) * (portrait ? 34 : 37),
+      dy: 50 + Math.sin(a - 0.36) * (portrait ? 36 : 33),
+    };
+    if (rel === 0) {
+      pos.bx = portrait ? 34 : 40;
+      pos.by = portrait ? 72 : 70;
+      pos.px = portrait ? 74 : 62;
+      pos.py = portrait ? 72 : 74;
+    }
+    out.push(pos);
+  }
+  return out;
+}
+
+function renderTable() {
+  const ctx = tableContext();
+  const before = captureRects();
+  const next = snapshot(ctx.table);
+  const diff = diffFrames(prev, next, ctx);
+
+  renderSeats(ctx);
+  renderBets(ctx);
+  renderPending(ctx);
+  renderDealer(ctx);
+  renderPot(ctx);
+  renderBoard(ctx);
+  renderCenterNote(ctx);
+  renderHud(ctx);
+  renderDock();
+  playMotion(diff, before, ctx);
+  prev = next;
+}
+
+/* ---------- diffing ---------- */
+
+function snapshot(table) {
+  if (!table) return null;
+  const seats = {};
+  for (const s of table.seats || []) {
+    seats[s.id] = {
+      seat: Number(s.seat),
+      bet: Number(s.bet) || 0,
+      folded: Boolean(s.folded),
+      action: s.lastAction || "",
+      shown: Array.isArray(s.cards) && s.cards.length > 0,
+      count: Number(s.cardsCount) || 0,
+    };
+  }
+  const sd = table.showdown;
+  return {
+    hand: Number(table.handNo) || 0,
+    phase: table.phase,
+    board: (table.board || []).length,
+    pot: Number(table.pot) || 0,
+    seats,
+    showdownKey: sd && (table.phase === "showdown" || table.phase === "ended") ? `${table.handNo}:${sd.total}:${sd.reason}` : "",
+    mine: (table.me?.cards || []).join(""),
+  };
+}
+
+function diffFrames(a, b, ctx) {
+  const d = {
+    newHand: false,
+    newBoard: [],
+    betUp: [],
+    collect: false,
+    folded: [],
+    showdown: false,
+    reveal: [],
+  };
+  if (!b || ctx.table.phase === "lobby") return d;
+  if (!a || a.hand !== b.hand) {
+    d.newHand = b.phase === "hand" && Boolean(a);
+    if (a) {
+      pops.clear();
+      wins.clear();
+    }
+    for (let i = 0; i < b.board; i += 1) if (a) d.newBoard.push(i);
+    if (a) for (const id of Object.keys(b.seats)) if (b.seats[id].bet > 0) d.betUp.push(id);
+    return d;
+  }
+  for (let i = a.board; i < b.board; i += 1) d.newBoard.push(i);
+  let prevBets = 0;
+  let nowBets = 0;
+  for (const [id, s] of Object.entries(b.seats)) {
+    const p = a.seats[id];
+    nowBets += s.bet;
+    if (!p) continue;
+    prevBets += p.bet;
+    if (s.bet > p.bet) d.betUp.push(id);
+    if (s.folded && !p.folded) d.folded.push(id);
+    if (s.shown && !p.shown) d.reveal.push(id);
+    if (s.action && s.action !== p.action) pops.set(id, { text: s.action, kind: actionKind(s.action), at: Date.now() });
+  }
+  if (prevBets > 0 && nowBets < prevBets && (b.board > a.board || b.phase !== "hand" || nowBets === 0)) d.collect = true;
+  if (b.showdownKey && b.showdownKey !== a.showdownKey) {
+    d.showdown = true;
+    const now = Date.now();
+    for (const r of ctx.showdown?.revealed || []) if (Number(r.won) > 0) wins.set(r.id, { amount: Number(r.won), at: now });
+    if (!ctx.showdown?.revealed?.length || ![...wins.keys()].length) {
+      for (const pot of ctx.showdown?.pots || []) {
+        for (const w of pot.winners || []) {
+          const id = typeof w === "string" ? w : w?.id;
+          const amount = typeof w === "object" ? Number(w.chips) : Number(pot.amount);
+          if (id && !wins.has(id)) wins.set(id, { amount: amount || Number(ctx.showdown.total) || 0, at: now });
+        }
+      }
+    }
+  }
+  return d;
+}
+
+function actionKind(text) {
+  const t = String(text);
+  if (t.includes("全下")) return "allin";
+  if (t.includes("弃")) return "fold";
+  if (t.includes("过牌")) return "check";
+  if (t.includes("跟注")) return "call";
+  if (t.includes("加注") || t.includes("下注")) return "raise";
+  return "check";
+}
+
+function captureRects() {
+  const out = { bets: new Map(), holes: new Map(), pot: null, avatars: new Map() };
+  for (const node of $$("#bets .bet")) out.bets.set(node.dataset.id, node.getBoundingClientRect());
+  for (const node of $$("#seats .seat[data-id]")) {
+    out.holes.set(node.dataset.id, $$(".hole .card", node).map((c) => c.getBoundingClientRect()));
+  }
+  const pot = $("#pot");
+  if (pot && !pot.hidden) out.pot = $("#pot-chips").getBoundingClientRect();
+  return out;
+}
+
+/* ---------- seats ---------- */
+
+function renderSeats(ctx) {
   const holder = $("#seats");
-  holder.textContent = "";
-  const bySeat = new Map(seats.map((seat) => [Number(seat.seat), seat]));
-  const meIndex = ((mySeatIndex % maxSeats) + maxSeats) % maxSeats;
+  const { table, seats, layout, maxSeats } = ctx;
+  const bySeat = new Map(seats.map((s) => [Number(s.seat), s]));
+  const now = Date.now();
+  const heroBest = heroHand(ctx);
+  const winnerBest = winnerHand(ctx);
+  const canInvite = Boolean(table.invite || lastInvite) && table.phase !== "ended";
+
+  for (const node of $$(".seat", holder)) {
+    if (Number(node.dataset.index) >= maxSeats) node.remove();
+  }
 
   for (let index = 0; index < maxSeats; index += 1) {
     const seat = bySeat.get(index);
-    const angle = Math.PI / 2 - (((index - meIndex + maxSeats) % maxSeats) * 2 * Math.PI) / maxSeats;
-    const x = 50 + Math.cos(angle) * 41;
-    const y = 50 + Math.sin(angle) * 37;
-    const node = document.createElement("div");
-    node.className = "seat";
-    node.style.left = `${x.toFixed(3)}%`;
-    node.style.top = `${y.toFixed(3)}%`;
-    node.dataset.seat = String(index);
+    const pos = layout[index];
+    let node = $(`.seat[data-index="${index}"]`, holder);
+    if (!node) {
+      node = document.createElement("div");
+      node.dataset.index = String(index);
+      holder.append(node);
+      memo.delete(`seat${index}`);
+    }
+    node.style.left = `${pos.x.toFixed(3)}%`;
+    node.style.top = `${pos.y.toFixed(3)}%`;
 
     if (!seat) {
-      node.classList.add("is-empty");
-      node.innerHTML = `<div class="seat-inner"><span>空座 ${index + 1}</span></div>`;
-      holder.append(node);
+      const sig = `empty:${table.phase}:${canInvite}`;
+      if (memo.get(`seat${index}`) === sig) continue;
+      memo.set(`seat${index}`, sig);
+      node.className = "seat is-empty";
+      delete node.dataset.id;
+      node.removeAttribute("aria-label");
+      node.innerHTML =
+        table.phase === "lobby" && canInvite
+          ? `<button class="seat-invite" type="button" data-invite-seat><b>+</b>邀请</button>`
+          : `<div class="av" aria-hidden="true">空</div>`;
       continue;
     }
 
-    const isMe = Boolean(seat.isMe || seat.id === myId);
+    const isMe = Boolean(seat.isMe || seat.id === ctx.myId);
     const isTurn = table.phase === "hand" && table.toAct === seat.id;
-    const folded = Boolean(seat.folded);
-    const allIn = Boolean(seat.allIn);
-    const out = Boolean(seat.out);
-    const sittingOut = Boolean(seat.sittingOut);
-    if (isMe) node.classList.add("is-me");
-    if (isTurn) node.classList.add("is-turn");
-    if (folded) node.classList.add("is-folded");
-    if (allIn) node.classList.add("is-allin");
-    if (out) node.classList.add("is-out");
-    if (sittingOut) node.classList.add("is-sittingout");
-
-    const badges = [];
-    if (seat.isDealer) badges.push(`<span class="badge badge-dealer" title="庄家">D</span>`);
-    if (seat.isSB) badges.push(`<span class="badge badge-sb" title="小盲">SB</span>`);
-    if (seat.isBB) badges.push(`<span class="badge badge-bb" title="大盲">BB</span>`);
-    if (allIn) badges.push(`<span class="badge badge-allin">全下</span>`);
-    if (folded) badges.push(`<span class="badge badge-folded">弃牌</span>`);
-    if (out) badges.push(`<span class="badge badge-out">淘汰</span>`);
-    if (sittingOut && !out) badges.push(`<span class="badge badge-folded">暂离</span>`);
-
-    const lastAction = seat.lastAction || (sittingOut ? "暂离" : folded ? "已弃牌" : allIn ? "全下" : "");
-    const labelParts = [
-      seat.name || "玩家",
-      `${fmtChips(seat.chips)} 筹码`,
-      seat.isDealer ? "庄家" : "",
-      seat.isSB ? "小盲" : "",
-      seat.isBB ? "大盲" : "",
-      folded ? "已弃牌" : "",
-      allIn ? "全下" : "",
-      out ? "已淘汰" : "",
-    ].filter(Boolean);
-    node.setAttribute("role", "group");
-    node.setAttribute("aria-label", labelParts.join("，"));
-
+    const reveal = Array.isArray(seat.cards) && seat.cards.length > 0 && !isMe;
+    const isWinner = ctx.winners.has(seat.id);
+    const inShowdown = Boolean(ctx.showdown);
+    const pop = pops.get(seat.id);
+    const popLive = pop && now - pop.at < 2600 ? pop : null;
+    const win = wins.get(seat.id);
+    const winLive = win && now - win.at < 2400 ? win : null;
+    let holeCards = null;
+    if (isMe && Array.isArray(table.me?.cards) && table.me.cards.length) holeCards = table.me.cards;
+    else if (Array.isArray(seat.cards) && seat.cards.length) holeCards = seat.cards;
+    const showBacks = !holeCards && !seat.folded && !seat.out && table.phase !== "lobby" && Number(seat.cardsCount) > 0;
+    const made = isWinner && winnerBest?.[seat.id] ? winnerBest[seat.id].cards : isMe && !inShowdown && heroBest?.cat >= 1 ? heroBest.made : [];
+    const handLabel = isMe && !seat.folded && table.phase === "hand" ? heroBest?.name || table.me?.handStrength?.label || "" : "";
+    const revealLabel = inShowdown && (reveal || (isMe && holeCards && !seat.folded)) ? revealHandName(ctx, seat, holeCards) : "";
     const avKey = avatarKey(seat.avatar);
-    const avUrl = avKey ? skinAsset(avKey) : "";
-    const avAttr = avUrl ? ` data-avatar-key="${avKey}" style="--avatar-art:url('${avUrl}')"` : "";
+
+    const sideR = !isMe && pos.x > 52;
+    const live = isMe && !seat.folded && myTurn(ctx) && Boolean(table.me?.legal?.fold);
+    const sig = JSON.stringify([
+      seat.name, seat.avatar, seat.chips, seat.folded, seat.allIn, seat.out, seat.sittingOut, seat.isSB, seat.isBB,
+      isMe, isTurn, holeCards, showBacks, isWinner, inShowdown, made, handLabel, revealLabel,
+      popLive && popLive.at, winLive && winLive.at, getSkin(), table.phase, sideR, live,
+    ]);
+    if (memo.get(`seat${index}`) === sig) continue;
+    memo.set(`seat${index}`, sig);
+
+    const cls = ["seat"];
+    if (sideR) cls.push("side-r");
+    if (isMe) cls.push("is-me");
+    if (live) cls.push("is-live");
+    if (isTurn) cls.push("is-turn");
+    if (seat.folded) cls.push("is-folded");
+    if (seat.allIn) cls.push("is-allin");
+    if (seat.out) cls.push("is-out");
+    if (seat.sittingOut) cls.push("is-sittingout");
+    if (reveal || (isMe && inShowdown)) cls.push("is-reveal");
+    if (inShowdown && isWinner) cls.push("is-winner");
+    if (inShowdown && !isWinner && (reveal || isMe) && !seat.folded) cls.push("is-loser");
+    node.className = cls.join(" ");
+    node.dataset.id = seat.id;
+    node.setAttribute("role", "group");
+    node.setAttribute(
+      "aria-label",
+      [seat.name || "玩家", `${fmtChips(seat.chips)} 筹码`, seat.isDealer ? "庄家" : "", seat.folded ? "已弃牌" : "", seat.allIn ? "全下" : ""]
+        .filter(Boolean)
+        .join("，"),
+    );
+
+    let tag = "";
+    if (seat.out) tag = `<span class="state-tag away">出局</span>`;
+    else if (seat.sittingOut) tag = `<span class="state-tag away">暂离</span>`;
+    else if (seat.allIn && table.phase === "hand") tag = `<span class="state-tag allin">ALL IN</span>`;
+    else if (seat.folded && table.phase === "hand" && !isMe) tag = `<span class="state-tag fold">弃牌</span>`;
+
+    const blind = seat.isBB ? `<span class="blind-tag bb">BB</span>` : seat.isSB ? `<span class="blind-tag">SB</span>` : "";
+    const popHtml = popLive
+      ? `<span class="act-pop k-${popLive.kind}" style="animation-delay:-${now - popLive.at}ms">${esc(popLive.text)}</span>`
+      : "";
+    const winHtml = winLive
+      ? `<span class="win-amount" style="animation-delay:-${now - winLive.at}ms">+${fmtChips(winLive.amount)}</span>`
+      : "";
+    const label = handLabel || revealLabel;
+
     node.innerHTML =
-      `<div class="seat-tags">${badges.join("")}</div>` +
-      `<div class="seat-inner">` +
-      `<div class="avatar-wrap"><div class="avatar"${avAttr} aria-hidden="true">${esc(avatarOf(seat.avatar))}</div>` +
-      `<div class="timer-ring" aria-hidden="true"></div></div>` +
-      `<div class="seat-info">` +
-      `<div class="seat-name">${esc(seat.name || "玩家")}${isMe ? `<span class="seat-you">你</span>` : ""}</div>` +
-      `<div class="seat-chips">${fmtChips(seat.chips)}</div>` +
-      `<div class="seat-last">${esc(lastAction)}</div>` +
-      `</div><div class="seat-cards"></div></div>` +
-      (Number(seat.bet) > 0
-        ? `<div class="seat-bet" data-chip="${chipFor(seat.bet)}">${fmtChips(seat.bet)}</div>`
-        : "");
+      `<div class="hole"></div>` +
+      `<div class="av" aria-hidden="true">${avatarInner(seat.avatar, avKey)}</div>` +
+      `<span class="ring" aria-hidden="true"></span>` +
+      tag +
+      `<div class="plate">${blind}<span class="pname">${esc(seat.name || "玩家")}</span>` +
+      `<span class="pstack">${seat.out ? "—" : shortChips(seat.chips)}</span>` +
+      (label ? `<span class="hand-name">${esc(label)}</span>` : "") +
+      `</div>` +
+      popHtml +
+      winHtml +
+      (live ? `<span class="fold-hint" aria-hidden="true">拖牌向牌心 · 扣牌</span>` : "");
 
-    const cardsHolder = $(".seat-cards", node);
-    const shownCards =
-      Array.isArray(seat.cards) && seat.cards.length
-        ? seat.cards
-        : isMe && Array.isArray(table.me?.cards) && table.me.cards.length
-          ? table.me.cards
-          : null;
-    if (shownCards && !folded && !out) {
-      for (const card of shownCards) cardsHolder.append(cardEl(card, { size: "sm" }));
-    } else if (!folded && !out && table.phase !== "lobby" && Number(seat.cardsCount) > 0) {
+    const hole = $(".hole", node);
+    if (holeCards && !(seat.folded && !isMe) && !seat.out) {
+      for (const card of holeCards) {
+        const el = cardEl(card, { size: "sm" });
+        if (made.includes(card)) el.classList.add(inShowdown ? "is-made" : "is-hint");
+        if (isMe && seat.folded) el.classList.add("is-dim");
+        hole.append(el);
+      }
+    } else if (showBacks) {
       const count = Math.min(2, Number(seat.cardsCount) || 2);
-      for (let i = 0; i < count; i += 1) cardsHolder.append(cardBack({ size: "sm" }));
+      for (let i = 0; i < count; i += 1) hole.append(cardBack({ size: "sm" }));
     }
-
-    const ring = $(".timer-ring", node);
-    if (ring && isTurn) {
-      ring.style.setProperty("--p", `${seatTimePercent(table, seat).toFixed(2)}`);
-    }
-    holder.append(node);
   }
 }
 
-function renderBoard(table) {
-  const holder = $("#board");
-  holder.textContent = "";
-  const board = Array.isArray(table.board) ? table.board : [];
-  for (let index = 0; index < 5; index += 1) {
-    holder.append(board[index] ? cardEl(board[index], { size: "lg" }) : emptyCard({ size: "lg" }));
-  }
+function avatarInner(value, key) {
+  const url = key ? skinAsset(key) : "";
+  if (url) return `<img class="av-img" src="${esc(url)}" alt="" draggable="false">`;
+  return esc(avatarOf(value));
 }
 
-function renderPot(table) {
-  const pot = Number(table.pot) || 0;
-  $("#pot-amount").textContent = fmtChips(pot);
-  $("#pot-fiat").textContent = fiatFromChips(pot, table.config);
+function paintAvatar(el, value) {
+  if (!el) return;
+  el.classList.add("av");
+  el.innerHTML = avatarInner(value, avatarKey(value));
+}
+
+function heroHand(ctx) {
+  const mine = ctx.table.me?.cards;
+  if (!Array.isArray(mine) || mine.length < 2) return null;
+  return best([...mine, ...ctx.board]);
+}
+
+function winnerHand(ctx) {
+  if (!ctx.showdown || ctx.board.length < 3) return null;
+  const out = {};
+  for (const r of ctx.showdown.revealed || []) {
+    if (!ctx.winners.has(r.id) || !Array.isArray(r.cards)) continue;
+    const result = best([...r.cards, ...ctx.board]);
+    if (result) out[r.id] = result;
+  }
+  return out;
+}
+
+function revealHandName(ctx, seat, cards) {
+  const r = ctx.showdown?.revealed?.find((x) => x.id === seat.id);
+  if (r?.hand) return r.hand;
+  if (ctx.showdown?.reason === "fold" || ctx.board.length < 3) return "";
+  const result = best([...(cards || seat.cards || []), ...ctx.board]);
+  return result?.name || "";
+}
+
+/* ---------- bets, dealer, pot, board ---------- */
+
+function chipArt(amount, bb) {
+  return chipDenoms(amount, bb).map((d) => `var(--chip-${d})`);
+}
+
+function stackHtml(amount, bb, maxHeight = 7) {
+  const art = chipArt(amount, bb);
+  const height = Math.min(maxHeight, stackHeight(amount, bb));
+  let html = "";
+  for (let i = 0; i < height; i += 1) {
+    html += `<span class="chip" style="top:${-i * 3}px;background-image:${art[i % art.length]}"></span>`;
+  }
+  return html;
+}
+
+function renderBets(ctx) {
+  const { seats, layout, table } = ctx;
+  const bb = Number(table.config?.bigBlind) || 50;
+  const live = seats.filter((s) => Number(s.bet) > 0);
+  const sig = JSON.stringify([live.map((s) => [s.id, s.seat, s.bet]), ctx.meIndex, ctx.portrait, getSkin()]);
+  if (memo.get("bets") === sig) return;
+  memo.set("bets", sig);
+  $("#bets").innerHTML = live
+    .map((s) => {
+      const pos = layout[Number(s.seat)] || layout[0];
+      return (
+        `<div class="bet" data-id="${esc(s.id)}" style="left:${pos.bx.toFixed(2)}%;top:${pos.by.toFixed(2)}%">` +
+        `<span class="stack">${stackHtml(s.bet, bb, 5)}</span>` +
+        `<span class="bet-amt">${shortChips(s.bet)}</span></div>`
+      );
+    })
+    .join("");
+}
+
+function renderDealer(ctx) {
+  const chip = $("#dealer-chip");
+  const dealer = ctx.seats.find((s) => s.isDealer) || ctx.seats.find((s) => Number(s.seat) === Number(ctx.table.dealerSeat));
+  if (!dealer || ctx.table.phase === "lobby") {
+    chip.hidden = true;
+    return;
+  }
+  const pos = ctx.layout[Number(dealer.seat)];
+  chip.hidden = false;
+  chip.style.left = `${pos.dx.toFixed(2)}%`;
+  chip.style.top = `${pos.dy.toFixed(2)}%`;
+}
+
+function renderPot(ctx) {
+  const { table, bets } = ctx;
+  const total = Number(table.pot) || 0;
+  const collected = Math.max(0, total - bets);
+  const sdTotal = ctx.showdown ? Number(ctx.showdown.total) || 0 : 0;
+  const shown = collected > 0 ? collected : 0;
+  const pot = $("#pot");
+  const sig = JSON.stringify([shown, total, table.pots, ctx.seats.map((s) => s.allIn), getSkin()]);
+  if (memo.get("pot") === sig) return;
+  memo.set("pot", sig);
+  pot.hidden = total <= 0;
+  const bb = Number(table.config?.bigBlind) || 50;
+  // The pile is what has been gathered; the number counts the bets in front too.
+  $("#pot-chips").innerHTML = shown > 0 ? stackHtml(shown, bb, 6) : "";
+  $("#pot-amount").textContent = fmtChips(total);
+  // Mid-street the pot layers are just unmatched bets; they only mean side pots
+  // once somebody is all-in.
   const pots = Array.isArray(table.pots) ? table.pots : [];
-  const side = $("#pot-side");
-  if (pots.length > 1) {
-    side.innerHTML = pots
-      .map((entry, index) => {
-        const label = index === 0 ? "主池" : `边池 ${index}`;
-        return `<span>${label} · ${fmtChips(entry.amount)}</span>`;
+  const allIn = ctx.seats.some((s) => s.allIn && !s.folded);
+  $("#pot-side").innerHTML =
+    pots.length > 1 && allIn
+      ? pots.map((p, i) => `<span class="side-pot">${i === 0 ? "主池" : `边池${i}`} ${shortChips(p.amount)}</span>`).join("")
+      : "";
+  pot.title = fiatFromChips(total || sdTotal, table.config);
+}
+
+function renderBoard(ctx) {
+  const holder = $("#board");
+  const winners = winnerHand(ctx);
+  const winnerCards = winners ? Object.values(winners).flatMap((w) => w.cards) : [];
+  const winnerMade = winnerCards.length ? winnerCards : null;
+  const hero = !ctx.showdown ? heroHand(ctx) : null;
+  const hint = hero && hero.cat >= 1 ? hero.made : [];
+  const sig = JSON.stringify([ctx.board, winnerMade, hint, getSkin(), ctx.table.phase]);
+  if (memo.get("board") === sig) return;
+  memo.set("board", sig);
+  holder.textContent = "";
+  for (let i = 0; i < 5; i += 1) {
+    const card = ctx.board[i];
+    if (!card) {
+      holder.append(emptyCard({ size: "lg" }));
+      continue;
+    }
+    const el = cardEl(card, { size: "lg" });
+    el.dataset.index = String(i);
+    if (winnerMade) el.classList.add(winnerMade.includes(card) ? "is-made" : "is-dim");
+    else if (hint.includes(card)) el.classList.add("is-hint");
+    holder.append(el);
+  }
+}
+
+function renderCenterNote(ctx) {
+  const { table } = ctx;
+  const note = $("#center-note");
+  const isHost = Boolean(state.me?.isHost);
+  const deck = (kind, label, disabled = false) =>
+    `<button class="deck" type="button" data-host="${kind}" data-pending-key="${kind}"${disabled ? " disabled" : ""}>` +
+    `<span class="deck-cards" aria-hidden="true"><i></i><i></i><i></i></span><span class="deck-label">${label}</span></button>`;
+  let html = "";
+  if (table.phase === "lobby") {
+    const seated = ctx.seats.length;
+    if (isHost) {
+      html =
+        seated < 2
+          ? `<p class="note">至少两人才能开局 · 点空椅邀请朋友</p>`
+          : `<p class="note">${seated} / ${ctx.maxSeats} 人入座</p>` + deck("start", "发牌");
+    } else {
+      html = `<p class="note">${seated} 人入座 · 等庄家发牌</p>`;
+    }
+  } else if (ctx.showdown) {
+    html = `<p class="note">${showdownSummary(ctx)}</p>` + (isHost && table.phase === "showdown" ? deck("next", "下一手") : "");
+  } else if (table.phase === "ended") {
+    html = `<p class="note">牌局已结束</p>`;
+  } else if (table.phase === "hand" && ctx.board.length === 0 && !table.toAct) {
+    html = `<p class="note">发牌中…</p>`;
+  }
+  const sig = html + (pending.has("start") ? "1" : "0");
+  if (memo.get("note") === sig) return;
+  memo.set("note", sig);
+  note.innerHTML = html;
+}
+
+function showdownSummary(ctx) {
+  const sd = ctx.showdown;
+  const names = [...ctx.winners].map((id) => ctx.seats.find((s) => s.id === id)?.name || "玩家");
+  const total = fmtChips(sd.total);
+  if (sd.reason === "fold") return `<span class="note-strong">${esc(names[0] || "")}</span> 赢得 ${total} · 其余弃牌`;
+  const hands = [...ctx.winners]
+    .map((id) => sd.revealed?.find((r) => r.id === id)?.hand)
+    .filter(Boolean);
+  const hand = hands[0] ? ` · ${esc(hands[0])}` : "";
+  if (names.length > 1) return `<span class="note-strong">${esc(names.join("、"))}</span> 平分 ${total}${hand}`;
+  return `<span class="note-strong">${esc(names[0] || "")}</span> 赢得 ${total}${hand}`;
+}
+
+function showBanner(ctx) {
+  const banner = $("#win-banner");
+  const sd = ctx.showdown;
+  if (!sd) return;
+  const names = [...ctx.winners].map((id) => ctx.seats.find((s) => s.id === id)?.name || "玩家");
+  const meWon = ctx.winners.has(ctx.myId);
+  const hand = sd.reason === "fold" ? "其余玩家弃牌" : sd.revealed?.find((r) => ctx.winners.has(r.id))?.hand || "";
+  const title = meWon
+    ? names.length > 1
+      ? `你平分了 ${fmtChips(sd.total)}`
+      : `你赢了 ${fmtChips(sd.total)}`
+    : `${names.join("、")} ${names.length > 1 ? "平分" : "赢得"} ${fmtChips(sd.total)}`;
+  banner.innerHTML = `<span class="wb-title">${esc(title)}</span>${hand ? `<span class="wb-hand">${esc(hand)}</span>` : ""}`;
+  banner.hidden = false;
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => {
+    banner.hidden = true;
+  }, 3600);
+}
+
+/* ---------- motion ---------- */
+
+function playMotion(diff, before, ctx) {
+  if (!diff) return;
+  const tableRect = $("#table").getBoundingClientRect();
+  const centerRect = $("#board").getBoundingClientRect();
+  const potRect = () => $("#pot-chips").getBoundingClientRect();
+  const bb = Number(ctx.table.config?.bigBlind) || 50;
+  let lag = 0;
+
+  // Chips gather into the middle at the end of a street.
+  if (diff.collect) {
+    const target = before.pot || { left: tableRect.left + tableRect.width / 2 - 10, top: centerRect.top - 30, width: 20, height: 20 };
+    for (const [id, rect] of before.bets) {
+      const s = ctx.seats.find((x) => x.id === id);
+      const amount = prev?.seats?.[id]?.bet || 0;
+      if (s && Number(s.bet) >= amount) continue;
+      fx.chips(rect, $("#pot").hidden ? target : potRect(), { count: 4, art: chipArt(amount, bb), duration: 520, size: chipSize() });
+    }
+    lag = 380;
+  }
+
+  // Fresh hand: cards fly out of the dealer's hands, one round at a time.
+  if (diff.newHand) {
+    fx.clear();
+    const dealer = $("#dealer-chip");
+    const from = dealer && !dealer.hidden ? dealer.getBoundingClientRect() : centerRect;
+    const order = [...ctx.seats]
+      .filter((s) => !s.out && !s.sittingOut)
+      .sort((a, b) => ringOrder(a, ctx) - ringOrder(b, ctx));
+    order.forEach((s, i) => {
+      const node = $(`#seats .seat[data-id="${cssId(s.id)}"]`);
+      const cards = node ? $$(".hole .card", node) : [];
+      cards.forEach((card, round) => {
+        fx.arrive(card, from, { delay: (round * order.length + i) * 90, rotate: -120, scale: 0.4, duration: 420 });
+      });
+    });
+  }
+
+  // Bets slide from the player to the felt.
+  for (const id of diff.betUp) {
+    const bet = $(`#bets .bet[data-id="${cssId(id)}"]`);
+    const seat = $(`#seats .seat[data-id="${cssId(id)}"] .av`);
+    if (bet && seat) fx.arrive(bet, seat.getBoundingClientRect(), { duration: 420, scale: 0.5, delay: diff.newHand ? 200 : 0 });
+  }
+
+  // Folded hands go to the muck.
+  for (const id of diff.folded) {
+    const rects = before.holes.get(id);
+    const isMe = id === ctx.myId;
+    if (rects?.length && !isMe) fx.muck(rects, centerRect);
+  }
+
+  // Board cards turn over.
+  diff.newBoard.forEach((index, i) => {
+    const card = $(`#board .card[data-index="${index}"]`);
+    if (card) fx.flip(card, { delay: lag + i * 150 });
+  });
+
+  // Showdown: hands flip, then the pot goes to the winner.
+  if (diff.reveal.length) {
+    diff.reveal.forEach((id, i) => {
+      const cards = $$(`#seats .seat[data-id="${cssId(id)}"] .hole .card`);
+      cards.forEach((c, j) => fx.flip(c, { delay: lag + i * 120 + j * 80 }));
+    });
+  }
+
+  if (diff.showdown) {
+    const from = before.pot || centerRect;
+    const delay = lag + (diff.reveal.length ? 650 : 250);
+    const total = Number(ctx.showdown?.total) || 0;
+    setTimeout(() => {
+      for (const id of ctx.winners) {
+        const av = $(`#seats .seat[data-id="${cssId(id)}"] .av`);
+        if (av) fx.chips(from, av.getBoundingClientRect(), { count: 8, art: chipArt(total, bb), duration: 760, stagger: 55, lift: -60, size: chipSize() });
+      }
+      showBanner(ctx);
+    }, delay);
+  }
+}
+
+function chipSize() {
+  const w = $("#table")?.getBoundingClientRect().width || 1000;
+  return Math.max(16, Math.min(28, w * 0.024));
+}
+
+function ringOrder(seat, ctx) {
+  const dealer = Number(ctx.table.dealerSeat) || 0;
+  return (Number(seat.seat) - dealer - 1 + ctx.maxSeats * 2) % ctx.maxSeats;
+}
+
+function cssId(id) {
+  return String(id).replace(/["\\]/g, "\\$&");
+}
+
+/* ---------- HUD ---------- */
+
+function myTurn(ctx) {
+  const legal = ctx.table.me?.legal;
+  const s = ctx.meSeat;
+  return (
+    ctx.table.phase === "hand" &&
+    Boolean(legal) &&
+    ctx.table.toAct === ctx.myId &&
+    !peerDown() &&
+    !s?.folded &&
+    !s?.out &&
+    !s?.allIn
+  );
+}
+
+function renderHud(ctx) {
+  const hud = $("#action-bar");
+  const { table } = ctx;
+  const isHost = Boolean(state.me?.isHost);
+  const s = ctx.meSeat;
+  const turn = myTurn(ctx);
+  const actor = table.seats?.find((x) => x.id === table.toAct);
+  const toCall = Math.max(0, (Number(table.currentBet) || 0) - (Number(s?.bet) || 0));
+  if (preAction && !preActionValid(ctx)) preAction = null;
+  syncPushKey(ctx, turn);
+
+  const sig = JSON.stringify([
+    table.phase, turn, table.me?.legal, table.currentBet, table.pot, s?.bet, s?.chips, s?.folded, s?.allIn, s?.out, s?.sittingOut,
+    actor?.id, isHost, preAction, rebuyOpen, peerDown(), toCall, Boolean(table.settlement), table.handNo, push, getSkin(),
+  ]);
+  if (memo.get("hud") === sig) return;
+  memo.set("hud", sig);
+  if (turn && !hud.querySelector(".slip.is-turn")) turnShownAt = Date.now();
+
+  const link = (label, attrs, cls = "") => `<button class="ql${cls ? ` ${cls}` : ""}" type="button" ${attrs}>${label}</button>`;
+  const links = (items) =>
+    items.length ? `<div class="slip-links">${items.join(`<span class="sep" aria-hidden="true">·</span>`)}</div>` : "";
+  const slip = (head, body = "", extra = "") => `<div class="slip${extra}"><div class="slip-head">${head}</div>${body}</div>`;
+  const clock = `<span class="hud-clock" id="hud-clock"></span>`;
+  const seated = s && !s.out && !s.sittingOut;
+  const rack = table.phase === "hand" && seated && !s.folded && !s.allIn ? rackHtml(ctx, turn) : "";
+  const rebuy = rebuyOpen
+    ? `<form class="rebuy-form" id="rebuy-form" novalidate><label class="rebuy-line">补码<input class="rebuy-amount" id="rebuy-amount" type="number" min="1" step="1" value="${Number(table.config?.startingChips) || 10000}" inputmode="numeric" aria-label="补码筹码"></label>` +
+      `<button class="ql ql-go" type="submit" data-pending-key="rebuy">补入</button></form>`
+    : "";
+
+  let html;
+  if (peerDown()) {
+    html = slip("<strong>庄家断了线</strong> · 正在重连");
+  } else if (table.phase === "lobby") {
+    html = slip(
+      isHost ? "<strong>你坐庄</strong> · 人齐了，点牌堆发牌" : "<strong>已入座</strong> · 等庄家发牌",
+      links(table.invite || lastInvite ? [link("邀请朋友", 'data-hud="invite"')] : []),
+    );
+  } else if (table.phase === "showdown") {
+    const out = s?.out || (Number(s?.chips) <= 0 && s);
+    html = slip(
+      isHost ? "<strong>本手结束</strong> · 点牌堆发下一手" : "<strong>本手结束</strong> · 等庄家发牌",
+      links([
+        ...(isHost ? [link("下一手", 'data-host="next" data-pending-key="next"', "ql-go")] : []),
+        link(out ? "补码再战" : "补码", 'data-hud="rebuy"'),
+        ...(isHost ? [link("收桌结算", 'data-host="end" data-pending-key="end"')] : []),
+      ]) + rebuy,
+    );
+  } else if (table.phase === "ended") {
+    html = slip("<strong>牌局结束</strong> · 输家签发，赢家验证", links(table.settlement ? [link("查看结算", 'data-hud="settle"', "ql-go")] : []));
+  } else if (!s || s.out) {
+    html = slip(s?.out ? "<strong>你已出局</strong> · 这手结束后可补码" : "旁观中");
+  } else if (s.sittingOut) {
+    html = slip("<strong>暂离中</strong> · 下一手前可回来");
+  } else if (s.folded) {
+    html = slip(`已扣牌 · 等 <strong>${esc(actor?.name || "其他人")}</strong>${clock}`);
+  } else if (s.allIn) {
+    html = slip("<strong>你已全下</strong> · 看公共牌说话");
+  } else if (turn) {
+    html = turnSlip(ctx) + rack;
+  } else {
+    const callTo = Number(table.currentBet) || 0;
+    const opts =
+      toCall > 0
+        ? [
+            ["fold", "扣牌"],
+            ["call", `跟 ${shortChips(Math.min(toCall, Number(s.chips) || 0))}`],
+            ["callany", "跟任何注"],
+          ]
+        : [
+            ["checkfold", "过或扣"],
+            ["check", "过牌"],
+            ["callany", "跟任何注"],
+          ];
+    const ticks = opts
+      .map(([kind, label]) => {
+        const on = preAction?.kind === kind;
+        return `<button class="tick${on ? " is-on" : ""}" type="button" data-pre="${kind}" data-call="${callTo}" aria-pressed="${on}"><i class="box" aria-hidden="true"></i>${label}</button>`;
       })
       .join("");
-  } else {
-    side.textContent = "";
+    html = slip(actor ? `等 <strong>${esc(actor.name || "对手")}</strong> 出手${clock}` : "发牌中…", `<div class="ticks">${ticks}</div>`) + rack;
+  }
+  hud.innerHTML = html;
+  // Only a new situation slides a fresh note in; edits to the same one stay put.
+  const mode = [table.phase, table.handNo, turn, s?.folded, s?.allIn, s?.out, peerDown()].join(":");
+  if (hud.dataset.mode !== mode) {
+    hud.dataset.mode = mode;
+    hud.querySelector(".slip")?.classList.add("is-enter");
   }
 }
 
-function renderCenterMeta(table, myId) {
-  const meta = $("#hand-meta");
-  const config = table.config || {};
-  const bits = [
-    `第 ${table.handNo ?? 0} 手`,
-    `盲注 ${fmtChips(config.smallBlind)} / ${fmtChips(config.bigBlind)}`,
-  ];
-  if (Number(config.ante) > 0) bits.push(`前注 ${fmtChips(config.ante)}`);
-  bits.push(`${fmtChips(config.startingChips)} 带入`);
-  meta.textContent = bits.join(" · ");
-
-  const hint = $("#turn-hint");
-  hint.className = "turn-hint";
-  if (table.phase === "lobby") {
-    hint.textContent = "等待开局";
-  } else if (table.phase === "showdown") {
-    hint.textContent = "摊牌";
-    hint.classList.add("is-active");
-  } else if (table.phase === "ended") {
-    hint.textContent = "牌局已结束";
-  } else if (table.phase === "hand") {
-    const actor = table.seats?.find((seat) => seat.id === table.toAct);
-    if (!actor) {
-      hint.textContent = "等待发牌";
-    } else {
-      const seconds = secondsLeft(table, actor);
-      const mine = actor.id === myId || actor.isMe;
-      hint.textContent = mine ? `轮到你行动 · ${seconds}s` : `${actor.name || "对手"} 思考中 · ${seconds}s`;
-      hint.classList.add(mine ? "is-mine" : "is-active");
-    }
-  }
-}
-
-function renderActionBar(table, myId) {
-  const bar = $("#action-bar");
-  const mySeat = table.seats?.find((seat) => seat.id === myId || seat.isMe);
+/* What the chips I've pushed forward would mean if I let go of them now. */
+function intent(ctx) {
+  const { table } = ctx;
   const legal = table.me?.legal;
-  const myTurn = table.phase === "hand" && Boolean(legal) && table.toAct === myId;
-  const canAct = myTurn && !peerDown() && !mySeat?.folded && !mySeat?.out && !mySeat?.allIn;
-
-  if (canAct) {
-    renderActiveBar(bar, table, mySeat, legal);
-    return;
+  const s = ctx.meSeat;
+  if (!legal || !s) return null;
+  const bounds = raiseBounds(table, legal, s);
+  const chips = Number(s.chips) || 0;
+  const toCall = Math.max(0, Number(legal.call) || 0);
+  const ghost = push <= 0;
+  const amount = ghost ? toCall : push;
+  const to = bounds.myBet + amount;
+  if (amount <= 0) return { kind: legal.check ? "check" : "none", amount: 0, to, ok: Boolean(legal.check), ghost, bounds };
+  const allIn = amount >= chips;
+  if (allIn) return { kind: to <= bounds.callTo || !bounds.hasRaise ? "call" : "allin", amount, to, ok: true, ghost, bounds, allIn };
+  if (toCall > 0 && to === bounds.callTo) return { kind: "call", amount, to, ok: true, ghost, bounds };
+  if (to < bounds.callTo) return { kind: "short", amount, to, ok: false, ghost, bounds, label: `还差 ${fmtChips(bounds.callTo - to)} 才够跟注` };
+  if (bounds.hasRaise && to >= bounds.min) {
+    const raise = bounds.callTo > 0;
+    return { kind: raise ? "raise" : "bet", amount, to, ok: true, ghost, bounds, label: raise ? "加注到" : "下注" };
   }
-  if (rebuyOpen && table.phase === "hand") rebuyOpen = false;
-  renderWaitingBar(bar, table, myId, mySeat);
+  return { kind: "short", amount, to, ok: false, ghost, bounds, label: `最少${bounds.callTo > 0 ? "加注到" : "下注"} ${fmtChips(bounds.min)}` };
 }
 
-function renderActiveBar(bar, table, mySeat, legal) {
-  const priorRaise = Number($("#raise-number")?.value);
-  const priorFocus = document.activeElement?.id;
-  const callAmount = Math.max(0, Number(legal.call) || 0);
-  const bounds = raiseBounds(table, legal, mySeat);
-  const initial = bounds.hasRaise ? bounds.min : 0;
-  const raiseLabel = bounds.callTo > 0 ? "加注到" : "下注";
-  const label = legalLabel(table);
-  const checkDisabled = legal.check ? "" : ' disabled data-locked="1"';
-  const foldDisabled = legal.fold ? "" : ' disabled data-locked="1"';
-  const callDisabled = callAmount > 0 ? "" : ' disabled data-locked="1"';
-  const raiseDisabled = bounds.hasRaise ? "" : ' disabled data-locked="1"';
+function intentText(it) {
+  if (!it) return "";
+  if (it.kind === "check") return "过牌";
+  if (it.kind === "call") return it.allIn ? `全下跟注 ${fmtChips(it.amount)}` : `跟注 ${fmtChips(it.amount)}`;
+  if (it.kind === "allin") return `全下 ${fmtChips(it.amount)}`;
+  if (it.kind === "short") return it.label;
+  return `${it.label} ${fmtChips(it.to)}`;
+}
 
-  bar.innerHTML =
-    `<div class="action-hand">` +
-    `<div class="card-row" id="action-hand-cards"></div>` +
-    `<div class="action-hand-copy"><span class="action-hand-label">我的手牌</span>` +
-    `<span class="action-hand-value">${esc(label)}</span></div></div>` +
-    `<div class="action-main">` +
-    `<button class="btn btn-fold" type="button" data-action="fold" data-pending-key="action" title="快捷键 F"${foldDisabled}>弃牌</button>` +
-    `<button class="btn btn-check" type="button" data-action="check" data-pending-key="action" title="快捷键 C"${checkDisabled}>过牌</button>` +
-    `<button class="btn btn-call" type="button" data-action="call" data-pending-key="action" title="快捷键 C"${callDisabled}>跟注 ${fmtChips(callAmount)}</button>` +
-    `</div>`;
-
+function turnSlip(ctx) {
+  const it = intent(ctx);
+  const legal = ctx.table.me.legal;
+  const { bounds } = it;
+  const head =
+    it.kind === "check"
+      ? `<strong>轮到你</strong> · 敲桌过牌，或推出筹码下注`
+      : it.ghost
+        ? `<strong>轮到你</strong> · 点桌上的筹码跟注，或从盘里加`
+        : it.ok
+          ? `<strong>${esc(intentText(it))}</strong>`
+          : `<span class="ink-red">${esc(intentText(it))}</span>`;
+  const key = (k) => `<kbd>${k}</kbd>`;
+  // Each decision is a brass medallion from the skin, laid on the note.
+  const medal = (icon, name, k, attrs, cls = "") =>
+    `<button class="medal${cls ? ` ${cls}` : ""}" type="button" ${attrs} style="--art:var(--icon-${icon})">` +
+    `<span class="medal-coin" aria-hidden="true"></span><span class="medal-name">${name}</span>${k ? key(k) : ""}</button>`;
+  const medals = [];
+  if (legal.fold) medals.push(medal("fold", "扣牌", "F", 'data-act="fold"', "medal-fold"));
+  const goIcon = { check: "check", call: "call", raise: "raise", bet: "raise", allin: "allin", short: "raise" }[it.kind] || "call";
+  const go =
+    it.kind === "check"
+      ? "过牌"
+      : it.kind === "allin" || it.allIn
+        ? `全下 ${shortChips(it.amount)}`
+        : it.kind === "call"
+          ? `跟注 ${shortChips(it.amount)}`
+          : it.kind === "raise"
+            ? `加注到 ${shortChips(it.to)}`
+            : it.kind === "bet"
+              ? `下注 ${shortChips(it.amount)}`
+              : "还差筹码";
+  medals.push(medal(goIcon, go, it.kind === "check" || it.ghost ? "C" : "↵", `data-go${it.ok ? "" : " disabled"}`, "medal-go"));
+  if (bounds.hasRaise && push <= 0) {
+    medals.push(medal("raise", bounds.callTo > 0 ? "加注" : "下注", "R", `data-push-to="${bounds.min}"`));
+    if (bounds.max > bounds.min) medals.push(medal("allin", "全下", "", `data-push-to="${bounds.max}"`));
+  }
+  const sizes = [];
+  if (push > 0) sizes.push(`<button class="ql" type="button" data-clear>${key("Esc")}收回筹码</button>`);
   if (bounds.hasRaise) {
-    const raiseBlock = document.createElement("div");
-    raiseBlock.className = "action-raise";
-    raiseBlock.innerHTML =
-      `<div class="raise-top">` +
-      `<span class="raise-label">${raiseLabel}</span>` +
-      `<input class="raise-slider" id="raise-slider" type="range" min="${bounds.min}" max="${bounds.max}" step="1" value="${initial}" aria-label="${raiseLabel}金额">` +
-      `<input class="raise-number" id="raise-number" type="number" min="${bounds.min}" max="${bounds.max}" step="1" value="${initial}" inputmode="numeric" aria-label="${raiseLabel}金额">` +
-      `<button class="btn btn-raise btn-sm" type="button" id="raise-submit" data-action="raise" data-pending-key="action"${raiseDisabled}>${esc(raiseButtonText(bounds, initial))}</button>` +
-      `</div>` +
-      `<div class="quick-row">` +
-      `<button class="quick" type="button" data-quick="half">1/2 池</button>` +
-      `<button class="quick" type="button" data-quick="pot">池</button>` +
-      `<button class="quick quick-allin" type="button" data-quick="allin">全下</button>` +
-      `<span class="keyboard-hint"><kbd>F</kbd> 弃牌 · <kbd>C</kbd> 过/跟 · <kbd>R</kbd> 加注</span>` +
-      `</div>`;
-    bar.append(raiseBlock);
+    const presets = presetList(ctx.table, bounds);
+    const half = presets.find((p) => p.label === "½池");
+    const full = presets.find((p) => p.label === "底池");
+    if (half && !half.disabled && half.value < bounds.max) sizes.push(`<button class="ql" type="button" data-push-to="${half.value}">半池</button>`);
+    if (full && !full.disabled && full.value < bounds.max) sizes.push(`<button class="ql" type="button" data-push-to="${full.value}">满池</button>`);
+    if (push > 0) sizes.push(`<button class="ql" type="button" data-push-to="${bounds.max}">全下</button>`);
   }
-
-  const row = $("#action-hand-cards");
-  const cards = Array.isArray(table.me?.cards) ? table.me.cards : Array.isArray(mySeat?.cards) ? mySeat.cards : [];
-  if (cards.length) {
-    for (const card of cards) row.append(cardEl(card, { size: "md" }));
-  } else {
-    row.append(cardBack({ size: "md" }), cardBack({ size: "md" }));
-  }
-
-  bindRaiseInputs(table, legal, mySeat);
-  if (bounds.hasRaise && Number.isFinite(priorRaise) && priorRaise > 0) {
-    const value = clampInt(priorRaise, bounds.min, bounds.max);
-    const slider = $("#raise-slider");
-    const number = $("#raise-number");
-    if (slider && number) {
-      slider.value = String(value);
-      number.value = String(value);
-      const submit = $("#raise-submit");
-      if (submit) submit.textContent = raiseButtonText(bounds, value);
-    }
-    if (priorFocus === "raise-slider" || priorFocus === "raise-number") {
-      $(`#${priorFocus}`)?.focus();
-    }
-  }
-}
-
-function renderWaitingBar(bar, table, myId, mySeat) {
-  const priorRebuy = Number($("#rebuy-amount")?.value);
-  const priorRebuyFocus = document.activeElement?.id;
-  const player = table.seats?.find((seat) => seat.id === table.toAct);
-  const seconds = player ? secondsLeft(table, player) : 0;
-  const isHost = Boolean(state.me?.isHost);
-  let title = "";
-  let sub = "";
-
-  if (peerDown()) {
-    title = "主机已断开";
-    sub = "正在尝试重连；也可以离桌后重新加入。";
-  } else if (table.phase === "lobby") {
-    title = isHost ? "牌桌已就绪" : "等待房主开局";
-    sub = "把邀请码发给朋友，人齐就能开始。";
-  } else if (table.phase === "showdown") {
-    title = "本手结束";
-    sub = isHost ? "确认结果后进入下一手，或结束牌局结算。" : "等待房主发下一手。";
-  } else if (table.phase === "ended") {
-    title = "牌局已结束";
-    sub = "结算完成后，欠款方签发 key，收款方验证。";
-  } else if (mySeat?.out) {
-    title = "你已淘汰";
-    sub = "可以补码后继续，或离桌。";
-  } else if (mySeat?.sittingOut) {
-    title = "你暂离牌桌";
-    sub = "下一手开始前可以回到牌桌。";
-  } else if (mySeat?.folded) {
-    title = "你已弃牌";
-    sub = "本手继续，等待其他玩家行动。";
-  } else if (mySeat?.allIn) {
-    title = "你已全下";
-    sub = "等待公共牌与摊牌。";
-  } else if (player) {
-    title = `等待 ${player.name || "对手"} 行动`;
-    sub = `第 ${table.handNo ?? 0} 手 · 盲注 ${fmtChips(table.config?.smallBlind)} / ${fmtChips(table.config?.bigBlind)}`;
-  } else {
-    title = "等待发牌";
-    sub = "下一手即将开始。";
-  }
-
-  const hostButtons = [];
-  if (isHost) {
-    if (table.phase === "lobby") {
-      hostButtons.push(
-        `<button class="btn btn-primary btn-sm" type="button" data-host="start" data-pending-key="start">开始牌局</button>`,
-      );
-    }
-    if (table.phase === "showdown") {
-      hostButtons.push(
-        `<button class="btn btn-primary btn-sm" type="button" data-host="next" data-pending-key="next">下一手</button>`,
-      );
-    }
-    if (table.phase !== "ended" && table.phase !== "hand") {
-      hostButtons.push(
-        `<button class="btn btn-ghost btn-sm" type="button" data-host="end" data-pending-key="end">结束牌局</button>`,
-      );
-    }
-  }
-
-  const rebuyDisabled = table.phase === "hand" ? ' disabled data-locked="1" title="两手之间才能补码"' : "";
-  const rebuyValue = Math.max(1, Math.round((Number(table.config?.bigBlind) || 50) * 20));
-
-  bar.innerHTML =
-    `<div class="action-wait">` +
-    `<div class="wait-copy"><span class="wait-title">${esc(title)}</span>` +
-    `<span class="wait-sub">${esc(sub)}</span></div>` +
-    (player ? `<span class="wait-timer" id="wait-timer">${seconds}s</span>` : "") +
-    `</div>` +
-    (hostButtons.length ? `<div class="host-controls">${hostButtons.join("")}</div>` : "") +
-    `<div class="rebuy-wrap">` +
-    `<button class="btn btn-ghost btn-sm rebuy-toggle" type="button" id="rebuy-toggle"${rebuyDisabled}>补码</button>` +
-    (rebuyOpen && table.phase !== "hand"
-      ? `<form class="rebuy-form" id="rebuy-form">` +
-        `<input class="input" id="rebuy-amount" type="number" min="1" step="1" value="${Number.isFinite(priorRebuy) && priorRebuy > 0 ? priorRebuy : rebuyValue}" inputmode="numeric" aria-label="补码筹码">` +
-        `<button class="btn btn-primary btn-sm" type="submit" data-pending-key="rebuy">加入</button>` +
-        `</form>`
+  return (
+    `<div class="slip is-turn"><div class="slip-head">${head}<span class="hud-clock" id="hud-clock"></span></div>` +
+    `<div class="medals">${medals.join("")}</div>` +
+    (sizes.length
+      ? `<div class="slip-links"><span class="slip-cap">${key("↑↓")}加减一个大盲</span>${sizes.join(`<span class="sep" aria-hidden="true">·</span>`)}</div>`
       : "") +
-    `</div>`;
-  if (priorRebuyFocus === "rebuy-amount") $("#rebuy-amount")?.focus();
+    `</div>`
+  );
 }
 
-/* ============================== actions ============================== */
+function trayDenoms(table) {
+  const bb = Math.max(2, Number(table.config?.bigBlind) || 50);
+  const sb = Math.max(1, Number(table.config?.smallBlind) || Math.floor(bb / 2));
+  return [
+    { v: sb, art: "--chip-25" },
+    { v: bb, art: "--chip-100" },
+    { v: bb * 5, art: "--chip-500" },
+    { v: bb * 25, art: "--chip-1000" },
+    { v: bb * 100, art: "--chip-5000" },
+  ];
+}
 
-async function sendAction(type, amount) {
-  const table = state?.table;
-  if (!table || table.phase !== "hand" || !table.me?.legal) return;
-  if (peerDown()) {
-    toast("主机连接已断开", "error");
-    return;
-  }
-  if (pending.has("action") || awaitingState) return;
-  pending.add("action");
-  if (!DEMO) awaitingState = true;
-  applyPending();
-  try {
-    if (DEMO) {
-      const result = demoAction(type, amount);
-      if (!result.ok) toast(result.error || "这个动作现在不可用", "warn");
-      render();
-      return;
-    }
-    const body = { type };
-    if (amount !== undefined && amount !== null) body.amount = Math.round(Number(amount));
-    const data = await request("/api/action", body);
-    if (data?.state) applyState(data.state);
-  } catch (error) {
-    awaitingState = false;
-    toast(error.message || "操作失败", "error");
-  } finally {
-    pending.delete("action");
-    applyPending();
+function pushCap(ctx) {
+  const legal = ctx.table.me?.legal;
+  const s = ctx.meSeat;
+  if (!legal || !s) return 0;
+  const bounds = raiseBounds(ctx.table, legal, s);
+  const chips = Number(s.chips) || 0;
+  if (bounds.hasRaise) return Math.max(0, Math.min(chips, bounds.max - bounds.myBet));
+  return Math.min(chips, Math.max(0, Number(legal.call) || 0));
+}
+
+function rackHtml(ctx, turn) {
+  const cap = turn ? pushCap(ctx) : 0;
+  const slots = trayDenoms(ctx.table)
+    .map((d) => {
+      const can = turn && push + d.v <= cap;
+      let stack = "";
+      for (let i = 0; i < 6; i += 1) stack += `<i style="--i:${i}"></i>`;
+      return (
+        `<button class="slot" type="button" data-chip="${d.v}" style="--art:var(${d.art})"${can ? "" : " disabled"} title="推出 ${fmtChips(d.v)} · 右键收回">` +
+        `<span class="slot-stack" aria-hidden="true">${stack}</span><span class="slot-val">${shortChips(d.v)}</span></button>`
+      );
+    })
+    .join("");
+  return `<div class="rack${turn ? " is-live" : ""}" role="group" aria-label="筹码盘">${slots}</div>`;
+}
+
+function syncPushKey(ctx, turn) {
+  const key = `${ctx.table.handNo}:${ctx.board.length}:${ctx.table.currentBet}:${turn ? 1 : 0}`;
+  if (key !== pushKey) {
+    pushKey = key;
+    push = 0;
   }
 }
 
-async function commitRaise() {
-  const table = state?.table;
-  const legal = table?.me?.legal;
-  const mySeat = table?.seats?.find((seat) => seat.isMe || seat.id === table.me?.id);
-  if (!table || !legal || !mySeat) return;
-  const bounds = raiseBounds(table, legal, mySeat);
-  if (!bounds.hasRaise) return;
-  const input = $("#raise-number");
-  let value = Number(input?.value);
-  if (!Number.isFinite(value)) value = bounds.min;
-  value = clampInt(value, bounds.min, bounds.max);
-  if (value < bounds.min || value > bounds.max) {
-    toast(`下注需要在 ${fmtChips(bounds.min)} – ${fmtChips(bounds.max)} 之间`, "warn");
+function setPush(value) {
+  const ctx = tableContext();
+  if (!myTurn(ctx)) return;
+  const next = clampInt(Math.round(Number(value) || 0), 0, pushCap(ctx));
+  if (next === push) return;
+  push = next;
+  memo.delete("hud");
+  memo.delete("pending");
+  render();
+}
+
+function setPushTo(to) {
+  const ctx = tableContext();
+  const myBet = Number(ctx.meSeat?.bet) || 0;
+  setPush(Number(to) - myBet);
+}
+
+/* The chips I'm holding over the line, and the bare felt I can knock on. */
+function renderPending(ctx) {
+  const el = $("#mybet");
+  const knockEl = $("#knock");
+  const turn = myTurn(ctx);
+  const it = turn ? intent(ctx) : null;
+  const bb = Number(ctx.table.config?.bigBlind) || 50;
+  const sig = JSON.stringify([turn, it && [it.kind, it.amount, it.to, it.ok, it.ghost], ctx.portrait, ctx.meIndex, ctx.maxSeats, getSkin()]);
+  if (memo.get("pending") === sig) return;
+  memo.set("pending", sig);
+  const p = ctx.layout[ctx.meIndex];
+  if (!it || it.kind === "none" || !p) {
+    el.hidden = true;
+    knockEl.hidden = true;
     return;
   }
-  const isAllIn = value >= bounds.max && bounds.max >= bounds.fullStackTo;
-  const type = isAllIn ? "allin" : bounds.callTo > 0 ? "raise" : "bet";
-  await sendAction(type, value);
+  knockEl.hidden = it.kind !== "check";
+  el.hidden = it.kind === "check";
+  for (const node of [el, knockEl]) {
+    node.style.left = `${p.px.toFixed(2)}%`;
+    node.style.top = `${p.py.toFixed(2)}%`;
+  }
+  if (el.hidden) return;
+  el.className = `mybet${it.ghost ? " is-ghost" : ""}${it.ok ? "" : " is-bad"}${it.kind === "allin" || it.allIn ? " is-allin" : ""}`;
+  el.disabled = !it.ok;
+  el.innerHTML =
+    `<span class="stack">${stackHtml(it.amount, bb, 9)}</span>` +
+    `<span class="mybet-label">${esc(intentText(it))}</span>` +
+    `<span class="mybet-hint">${it.ok ? (it.ghost ? "点筹码跟注" : "点筹码推出") : "再加些筹码"}</span>`;
+}
+
+async function commitPush() {
+  const ctx = tableContext();
+  if (!myTurn(ctx)) return;
+  const it = intent(ctx);
+  if (!it) return;
+  if (it.kind === "check") return knock();
+  if (!it.ok) {
+    $("#mybet")?.animate?.(
+      [{ transform: "translate(-50%, -50%)" }, { transform: "translate(calc(-50% - 4px), -50%)" }, { transform: "translate(calc(-50% + 4px), -50%)" }, { transform: "translate(-50%, -50%)" }],
+      { duration: 220 },
+    );
+    return;
+  }
+  if (it.kind === "call") return sendAction("call");
+  if (it.kind === "allin") return sendAction("allin", it.bounds.max);
+  return sendAction(it.kind, it.to);
+}
+
+function knock() {
+  const ctx = tableContext();
+  if (!myTurn(ctx) || !ctx.table.me?.legal?.check) return;
+  const k = $("#knock");
+  k?.classList.add("is-knocked");
+  if (!reducedMotion()) {
+    $("#table")?.animate?.(
+      [{ translate: "0 0" }, { translate: "0 2px" }, { translate: "0 0" }, { translate: "0 2px" }, { translate: "0 0" }],
+      { duration: 280, easing: "ease-out" },
+    );
+  }
+  setTimeout(() => sendAction("check"), 240);
+}
+
+function foldMine() {
+  const ctx = tableContext();
+  if (!myTurn(ctx) || !ctx.table.me?.legal?.fold) return;
+  const hole = $("#seats .seat.is-me .hole");
+  if (hole) {
+    const rects = $$(".card", hole).map((c) => c.getBoundingClientRect());
+    fx.muck(rects, $("#board").getBoundingClientRect());
+    hole.style.visibility = "hidden";
+  }
+  sendAction("fold");
+}
+
+function presetList(table, bounds) {
+  const pot = Number(table.pot) || 0;
+  const callTo = bounds.callTo;
+  const toCall = Math.max(0, callTo - bounds.myBet);
+  const potAfterCall = pot + toCall;
+  const at = (fraction) => clampInt(Math.round(callTo + potAfterCall * fraction), bounds.min, bounds.max);
+  const list = [
+    { label: "最小", value: bounds.min },
+    { label: "⅓池", value: at(1 / 3) },
+    { label: "½池", value: at(0.5) },
+    { label: "⅔池", value: at(2 / 3) },
+    { label: "底池", value: at(1) },
+    { label: "全下", value: bounds.max },
+  ];
+  return list.map((p, i) => ({ ...p, disabled: i > 0 && i < 5 && p.value >= bounds.max && list[i - 1].value >= bounds.max }));
 }
 
 function raiseBounds(table, legal, mySeat) {
@@ -666,194 +1320,281 @@ function raiseBounds(table, legal, mySeat) {
   };
 }
 
-function bindRaiseInputs(table, legal, mySeat) {
-  const slider = $("#raise-slider");
-  const number = $("#raise-number");
-  if (!slider || !number) return;
-  const bounds = raiseBounds(table, legal, mySeat);
-  const sync = (value) => {
-    const next = clampInt(Number(value) || bounds.min, bounds.min, bounds.max);
-    slider.value = String(next);
-    number.value = String(next);
-    const submit = $("#raise-submit");
-    if (submit) submit.textContent = raiseButtonText(bounds, next);
-  };
-  slider.addEventListener("input", () => {
-    number.value = slider.value;
-    const submit = $("#raise-submit");
-    if (submit) submit.textContent = raiseButtonText(bounds, Number(slider.value));
-  });
-  number.addEventListener("input", () => {
-    const value = Number(number.value);
-    if (Number.isFinite(value)) {
-      slider.value = String(clampInt(value, bounds.min, bounds.max));
-      const submit = $("#raise-submit");
-      if (submit) submit.textContent = raiseButtonText(bounds, Number(slider.value));
+/* ---------- pre-actions ---------- */
+
+function preActionValid(ctx) {
+  if (!preAction) return false;
+  const { table } = ctx;
+  if (table.phase !== "hand") return false;
+  if (preAction.hand !== table.handNo || preAction.street !== ctx.board.length) return false;
+  if ((preAction.kind === "check" || preAction.kind === "call") && preAction.callTo !== (Number(table.currentBet) || 0)) return false;
+  const s = ctx.meSeat;
+  return Boolean(s && !s.folded && !s.allIn && !s.out);
+}
+
+function schedulePreAction() {
+  clearTimeout(preTimer);
+  if (!preAction || !state?.table) return;
+  const ctx = tableContext();
+  if (!preActionValid(ctx)) {
+    preAction = null;
+    return;
+  }
+  if (!myTurn(ctx)) return;
+  preTimer = setTimeout(() => {
+    const now = tableContext();
+    if (!preAction || !myTurn(now) || !preActionValid(now)) return;
+    const legal = now.table.me.legal;
+    const kind = preAction.kind;
+    preAction = null;
+    if (kind === "checkfold" || kind === "fold") sendAction(legal.check ? "check" : "fold");
+    else if (kind === "check") legal.check ? sendAction("check") : render();
+    else if (kind === "call") Number(legal.call) > 0 ? sendAction("call") : legal.check ? sendAction("check") : render();
+    else if (kind === "callany") sendAction(legal.check ? "check" : "call");
+  }, 380);
+}
+
+/* ---------- dock ---------- */
+
+function renderDock() {
+  if (!dockOpen) return;
+  const list = $("#log-list");
+  const logs = Array.isArray(state?.table?.log) ? state.table.log : [];
+  const sig = `${logs.length}:${logs.at(-1)?.at}`;
+  if (memo.get("dock") === sig) return;
+  memo.set("dock", sig);
+  const stick = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
+  list.innerHTML = logs.length
+    ? logs
+        .slice(-80)
+        .map(
+          (e) =>
+            `<li class="log-item" data-kind="${esc(e.kind || "system")}"><span class="log-time">${formatClock(e.at)}</span>${esc(e.text || "")}</li>`,
+        )
+        .join("")
+    : `<li class="log-item" data-kind="system">还没有记录</li>`;
+  if (stick || list.dataset.init !== "1") list.scrollTop = list.scrollHeight;
+  list.dataset.init = "1";
+}
+
+function toggleDock(open = !dockOpen) {
+  dockOpen = open;
+  memo.delete("dock");
+  render();
+  if (dockOpen && NARROW.matches) $("#chat-text")?.focus();
+}
+
+/* ============================== actions ============================== */
+
+async function sendAction(type, amount) {
+  const table = state?.table;
+  if (!table || table.phase !== "hand" || !table.me?.legal) return;
+  if (peerDown()) {
+    toast("主机连接已断开", "error");
+    return;
+  }
+  if (pending.has("action") || awaitingState) return;
+  pending.add("action");
+  preAction = null;
+  if (!DEMO) awaitingState = true;
+  applyPending();
+  try {
+    const body = { type };
+    if (amount !== undefined && amount !== null) body.amount = Math.round(Number(amount));
+    if (DEMO) {
+      const result = demo.post("/api/action", body);
+      if (!result.ok) toast(result.error || "这个动作现在不可用", "warn");
+      return;
     }
-  });
-  number.addEventListener("blur", () => sync(number.value));
-}
-
-function raiseButtonText(bounds, value) {
-  if (value >= bounds.max) return `全下 ${fmtChips(bounds.max)}`;
-  return `${bounds.callTo > 0 ? "加注到" : "下注"} ${fmtChips(value)}`;
-}
-
-function legalLabel(table) {
-  const hand = table.me?.handStrength;
-  if (hand?.label) return hand.label;
-  if (table.phase === "hand") return "等待行动";
-  return "—";
+    const data = await request("/api/action", body);
+    if (data?.state) applyState(data.state);
+  } catch (error) {
+    awaitingState = false;
+    toast(error.message || "操作失败", "error");
+  } finally {
+    pending.delete("action");
+    applyPending();
+  }
 }
 
 /* ============================== settlement ============================== */
 
+function standings() {
+  const table = state.table;
+  const transfers = table.settlement?.transfers || [];
+  const config = table.config || {};
+  const rows = new Map();
+  const ensure = (id, name, avatar) => {
+    if (!rows.has(id)) rows.set(id, { id, name: name || "玩家", avatar: avatar || "", chips: 0, amount: 0 });
+    const row = rows.get(id);
+    if (name && row.name === "玩家") row.name = name;
+    if (avatar && !row.avatar) row.avatar = avatar;
+    return row;
+  };
+  for (const s of table.seats || []) ensure(s.id, s.name, s.avatar);
+  if (transfers.length) {
+    for (const t of transfers) {
+      const from = ensure(t.from, t.fromName);
+      const to = ensure(t.to, t.toName);
+      from.chips -= Number(t.amountChips) || 0;
+      to.chips += Number(t.amountChips) || 0;
+      from.amount -= Number(t.amount) || 0;
+      to.amount += Number(t.amount) || 0;
+    }
+  } else {
+    for (const s of table.seats || []) {
+      const row = ensure(s.id);
+      row.chips = (Number(s.chips) || 0) - (Number(config.startingChips) || 0);
+      row.amount = row.chips * (Number(config.chipValue) || 0);
+    }
+  }
+  return [...rows.values()].sort((a, b) => b.chips - a.chips);
+}
+
+function netClass(n) {
+  return n > 0 ? "up" : n < 0 ? "down" : "even";
+}
+
+function signed(n, fmt) {
+  if (n > 0) return `+${fmt(n)}`;
+  if (n < 0) return `−${fmt(Math.abs(n))}`;
+  return fmt(0);
+}
+
 function renderSettlement() {
-  const table = state?.table;
-  const settlement = table?.settlement;
-  if (!settlement) return;
+  const table = state.table;
+  const settlement = table.settlement;
   const transfers = Array.isArray(settlement.transfers) ? settlement.transfers : [];
   const myId = state?.me?.id || table.me?.id;
   const config = table.config || {};
-  const pendingCount = transfers.filter((item) => item.status !== "verified").length;
+  const unit = transfers[0]?.unit || config.unit || "cost";
+  const money = (n) => formatAmount(n, unit, config.currency);
+  const open = transfers.filter((t) => t.status !== "verified" && t.status !== "small").length;
 
-  $("#settle-sub").textContent =
-    `${table.name || "牌桌"} · 第 ${table.handNo ?? 0} 手 · ${transfers.length} 笔转账 · ${pendingCount} 笔未结清`;
+  const rows = standings();
+  const me = rows.find((r) => r.id === myId);
+  const myRank = rows.indexOf(me) + 1;
+  $("#settle-title").textContent =
+    me && rows.length > 1 ? (myRank === 1 && me.chips > 0 ? "今夜，你是赢家" : me.chips > 0 ? "今夜小有斩获" : me.chips < 0 ? "今夜手气欠佳" : "今夜不输不赢") : "今夜战绩";
+  $("#settle-sub").textContent = `${table.name || "牌桌"} · 共 ${fmtChips(table.handNo)} 手 · ${rows.length} 位玩家`;
 
-  const toIssue = transfers.filter(
-    (t) => t.from === myId && (t.status === "pending" || t.status === "failed"),
-  ).length;
-  const toVerify = transfers.filter(
-    (t) => t.to === myId && t.key && t.status !== "verified",
-  ).length;
+  const step = (row, place) => {
+    const inner =
+      (place === 1 ? `<span class="step-trophy" aria-hidden="true"></span>` : "") +
+      `<div class="av" aria-hidden="true">${avatarInner(row.avatar, avatarKey(row.avatar))}</div>` +
+      `<span class="step-name">${esc(row.name)}${row.id === myId ? "（你）" : ""}</span>` +
+      `<span class="step-net ${netClass(row.chips)}">${signed(row.chips, fmtChips)}</span>` +
+      `<span class="step-money">${esc(signed(row.amount, (n) => money(n)))}</span>` +
+      `<span class="plinth">${place}</span>`;
+    return `<div class="step step-${place}">${inner}</div>`;
+  };
+  const top = rows.slice(0, 3);
+  const order = top.length === 3 ? [top[1], top[0], top[2]] : top.length === 2 ? [top[1], top[0]] : top;
+  const places = top.length === 3 ? [2, 1, 3] : top.length === 2 ? [2, 1] : [1];
+  const podiumSig = JSON.stringify([rows.slice(0, 3), getSkin()]);
+  if (memo.get("podium") !== podiumSig) {
+    memo.set("podium", podiumSig);
+    $("#podium").innerHTML = rows.length >= 2 ? order.map((r, i) => step(r, places[i])).join("") : "";
+    $("#podium").style.gridTemplateColumns = `repeat(${order.length}, minmax(0, 220px))`;
+  }
+  $("#ranks").innerHTML = rows
+    .slice(3)
+    .map(
+      (r, i) =>
+        `<li class="rank-row"><span class="rank-no">${i + 4}</span>` +
+        `<div class="av" aria-hidden="true">${avatarInner(r.avatar, avatarKey(r.avatar))}</div>` +
+        `<span>${esc(r.name)}${r.id === myId ? "（你）" : ""}</span>` +
+        `<span class="rank-net ${netClass(r.chips)}">${signed(r.chips, fmtChips)}<small>${esc(signed(r.amount, (n) => money(n)))}</small></span></li>`,
+    )
+    .join("");
+
+  $("#ledger-count").textContent = transfers.length ? `${transfers.length} 笔 · ${open} 笔未结清` : "";
+  const toIssue = transfers.filter((t) => t.from === myId && (t.status === "pending" || t.status === "failed")).length;
+  const toVerify = transfers.filter((t) => t.to === myId && t.key && t.status !== "verified").length;
   const issueAll = $("#settle-issue-all");
   const verifyAll = $("#settle-verify-all");
-  if (issueAll) {
-    issueAll.hidden = toIssue === 0;
+  if (!pending.has("settle-issue-all")) {
+    issueAll.hidden = toIssue < 2;
     issueAll.textContent = `一键签发（${toIssue}）`;
   }
-  if (verifyAll) {
-    verifyAll.hidden = toVerify === 0;
+  if (!pending.has("settle-verify-all")) {
+    verifyAll.hidden = toVerify < 2;
     verifyAll.textContent = `一键验证（${toVerify}）`;
   }
 
-  const unit = transfers[0]?.unit || config.unit || "cost";
-  const totalOut = transfers.filter((t) => t.from === myId).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-  const totalIn = transfers.filter((t) => t.to === myId).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-  $("#settle-summary").innerHTML =
-    `<div class="summary-cell"><div class="summary-label">转账</div><div class="summary-value">${transfers.length} <small>笔</small></div></div>` +
-    `<div class="summary-cell"><div class="summary-label">你需支付</div><div class="summary-value">${esc(formatAmount(totalOut, unit, config.currency))}</div></div>` +
-    `<div class="summary-cell"><div class="summary-label">你应收</div><div class="summary-value">${esc(formatAmount(totalIn, unit, config.currency))}</div></div>`;
-
   const holder = $("#settle-cards");
-  holder.textContent = "";
-  if (!transfers.length) {
-    holder.innerHTML = `<div class="settle-empty">本局没有需要结算的转账。</div>`;
-    return;
-  }
-
-  for (const transfer of transfers) {
-    holder.append(settlementCard(transfer, myId, config));
-  }
+  const avatars = new Map((table.seats || []).map((s) => [s.id, s.avatar]));
+  holder.innerHTML = transfers.length
+    ? transfers.map((t) => billHtml(t, myId, config, avatars)).join("")
+    : `<div class="settle-empty">今晚没有需要结算的账。</div>`;
 }
 
-function settlementCard(transfer, myId, config) {
-  const isPayer = transfer.from === myId;
-  const isPayee = transfer.to === myId;
-  const status = transfer.status || "pending";
-  const hasKey = Boolean(transfer.key);
-  const card = document.createElement("article");
-  card.className = "transfer-card";
-  card.dataset.status = status;
-
-  const role = isPayer
-    ? `<span class="transfer-role role-pay">你需支付</span>`
-    : isPayee
-      ? `<span class="transfer-role">你应收</span>`
-      : "";
+function billHtml(t, myId, config, avatars) {
+  const isPayer = t.from === myId;
+  const isPayee = t.to === myId;
+  const status = t.status || "pending";
+  const hasKey = Boolean(t.key);
+  const role = isPayer ? `<span class="bill-role">你付</span>` : isPayee ? `<span class="bill-role in">你收</span>` : "";
   const keyHelp = isPayee
     ? hasKey
-      ? "key 只显示给你"
-      : "等待对方签发"
+      ? "只有你看得到这把 key"
+      : "等对方签发"
     : isPayer
       ? status === "issued" || status === "verified"
-        ? "已签发，收款方可见"
-        : "key 只发给收款人，本机不显示"
+        ? "已签发，收款人可见"
+        : "签发后只交给收款人"
       : "仅交易双方可见";
-
-  const keyHtml =
-    `<div class="key-box">` +
-    `<div class="key-label"><span>GATEWAY KEY</span><span>${esc(keyHelp)}</span></div>` +
-    (hasKey
-      ? `<code class="key-value">${esc(transfer.key)}</code>` +
-        `<div class="key-actions">` +
-        `<button class="btn btn-outline btn-sm" type="button" data-copy-value="${esc(transfer.key)}">复制 key</button>` +
-        `<button class="btn btn-ghost btn-sm" type="button" data-copy-transfer="${esc(transfer.id)}">复制接入信息</button>` +
-        `</div>`
-      : `<span class="key-value is-empty">${isPayee ? "尚未收到 key" : "签发后由收款方验证"}</span>`) +
-    `</div>`;
 
   const actions = [];
   if (isPayer && (status === "pending" || status === "failed")) {
-    actions.push(
-      `<button class="btn btn-primary btn-sm" type="button" data-issue="${esc(transfer.id)}" data-pending-key="settle:${esc(transfer.id)}">签发 key</button>`,
-    );
+    actions.push(`<button class="btn btn-primary btn-sm" type="button" data-issue="${esc(t.id)}" data-pending-key="settle:${esc(t.id)}">签发 key 付账</button>`);
     if (!state.profile?.gatewayUrl) {
-      actions.push(
-        `<button class="btn btn-ghost btn-sm" type="button" data-share-gateway data-pending-key="share-gateway">共享网关</button>`,
-      );
+      actions.push(`<button class="btn btn-ghost btn-sm" type="button" data-share-gateway data-pending-key="share-gateway">共享网关</button>`);
     }
   }
   if (isPayee && hasKey && status !== "verified") {
-    actions.push(
-      `<button class="btn btn-primary btn-sm" type="button" data-verify="${esc(transfer.id)}" data-pending-key="settle:${esc(transfer.id)}">验证 key</button>`,
-    );
+    actions.push(`<button class="btn btn-primary btn-sm" type="button" data-verify="${esc(t.id)}" data-pending-key="settle:${esc(t.id)}">验证 key 收账</button>`);
   }
-  if (actions.length === 0) {
-    if (status === "verified") actions.push(`<span class="inline-status ok">已结清</span>`);
-    else if (status === "failed") actions.push(`<span class="inline-status warn">等待重新签发</span>`);
-    else if (status === "issued") actions.push(`<span class="inline-status">等待验证</span>`);
+  if (isPayee && hasKey) {
+    actions.push(`<button class="btn btn-outline btn-sm" type="button" data-copy-value="${esc(t.key)}">复制 key</button>`);
+    actions.push(`<button class="btn btn-ghost btn-sm" type="button" data-copy-transfer="${esc(t.id)}">复制接入信息</button>`);
+  }
+  if (!actions.length) {
+    const note = { verified: "已结清", failed: "等待重新签发", issued: "等待收款人验证", small: "低于最小结算额，免结", pending: "等待付款人签发" }[status] || "";
+    if (note) actions.push(`<span class="bill-note">${note}</span>`);
   }
 
-  card.innerHTML =
-    `<div class="transfer-head">` +
-    `<div class="transfer-parties">` +
-    `<div class="party"><span class="party-dot" aria-hidden="true">${esc(initialOf(transfer.fromName))}</span>` +
-    `<span class="party-name">${esc(transfer.fromName || "玩家")}</span></div>` +
-    `<span class="arrow" aria-hidden="true">→</span>` +
-    `<div class="party"><span class="party-dot" aria-hidden="true">${esc(initialOf(transfer.toName))}</span>` +
-    `<span class="party-name">${esc(transfer.toName || "玩家")}</span></div>` +
+  return (
+    `<article class="bill${isPayer || isPayee ? " is-mine" : ""}" data-status="${esc(status)}">` +
+    `<div class="bill-top"><span>欠条 · IOU</span><span class="bill-status">${esc(statusLabel(status, isPayer, isPayee))}</span></div>` +
+    `<div class="bill-parties">` +
+    `<div class="av" aria-hidden="true">${avatarInner(avatars.get(t.from), avatarKey(avatars.get(t.from)))}</div>` +
+    `<span class="bill-who">${esc(t.fromName || "玩家")}</span><span class="bill-arrow" aria-hidden="true"></span>` +
+    `<span class="bill-who">${esc(t.toName || "玩家")}</span>` +
+    `<div class="av" aria-hidden="true">${avatarInner(avatars.get(t.to), avatarKey(avatars.get(t.to)))}</div>` +
     `</div>` +
-    `<span class="status-badge" data-status="${esc(status)}">${esc(statusLabel(status, isPayer, isPayee))}</span>` +
+    `<div class="bill-amount">${esc(formatAmount(t.amount, t.unit || config.unit, config.currency))}${role}</div>` +
+    `<div class="bill-chips">${fmtChips(t.amountChips)} 筹码</div>` +
+    `<div class="bill-key"><span class="key-help">${esc(keyHelp)}</span>` +
+    (hasKey ? `<code>${esc(t.key)}</code>` : "") +
     `</div>` +
-    `<div class="transfer-amount"><strong>${esc(formatAmount(transfer.amount, transfer.unit || config.unit, config.currency))}</strong>` +
-    `<span>${fmtChips(transfer.amountChips)} 筹码</span>${role}</div>` +
-    keyHtml +
-    `<div class="transfer-meta">` +
-    (transfer.expires ? `<span>到期 ${esc(formatExpiry(transfer.expires))}</span>` : "") +
-    (transfer.error ? `<span class="transfer-error">${esc(transfer.error)}</span>` : "") +
+    `<div class="bill-meta">` +
+    (t.expires ? `<span>key 到期 ${esc(formatExpiry(t.expires))}</span>` : "") +
+    (t.error ? `<span class="bill-error">${esc(t.error)}</span>` : "") +
     `</div>` +
-    (actions.length ? `<div class="transfer-actions">${actions.join("")}</div>` : "");
-  return card;
+    `<div class="bill-actions">${actions.join("")}</div>` +
+    (status === "verified" ? `<span class="bill-stamp" aria-hidden="true"></span>` : "") +
+    `</article>`
+  );
 }
 
-function askConfirm(text, title = "确认") {
-  if (confirmResolve) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    confirmResolve = resolve;
-    $("#confirm-title").textContent = title;
-    $("#confirm-text").textContent = text;
-    const dialog = $("#modal-confirm");
-    if (dialog && !dialog.open) dialog.showModal();
-  });
-}
-
-function finishConfirm(value) {
-  const resolve = confirmResolve;
-  confirmResolve = null;
-  const dialog = $("#modal-confirm");
-  if (dialog?.open) dialog.close();
-  if (resolve) resolve(value);
+function statusLabel(status, isPayer, isPayee) {
+  if (status === "pending") return isPayee ? "待对方签发" : "待签发";
+  if (status === "issued") return isPayee ? "待你验证" : "已签发";
+  if (status === "failed") return "失败";
+  if (status === "small") return "免结";
+  if (status === "verified") return "已结清";
+  return String(status || "未知");
 }
 
 async function issueTransfer(id) {
@@ -866,44 +1607,29 @@ async function verifyTransfer(id) {
   if (result.ok) toast("key 验证通过，这笔已结清", "info");
 }
 
-async function bulkIssue() {
-  if (pending.has("settle-issue-all") || [...pending].some((key) => key.startsWith("settle:"))) return;
+async function bulk(kind) {
+  const busyKey = kind === "issue" ? "settle-issue-all" : "settle-verify-all";
+  if (pending.has(busyKey) || [...pending].some((key) => key.startsWith("settle:"))) return;
   const transfers = state?.table?.settlement?.transfers || [];
   const myId = state?.me?.id;
   const ids = transfers
-    .filter((t) => t.from === myId && (t.status === "pending" || t.status === "failed"))
+    .filter((t) =>
+      kind === "issue"
+        ? t.from === myId && (t.status === "pending" || t.status === "failed")
+        : t.to === myId && t.key && t.status !== "verified",
+    )
     .map((t) => t.id);
   if (!ids.length) return;
-  const btn = $("#settle-issue-all");
+  const btn = kind === "issue" ? $("#settle-issue-all") : $("#settle-verify-all");
   let done = 0;
   for (const id of ids) {
-    if (btn) btn.textContent = `签发中 ${done + 1}/${ids.length}…`;
-    const result = await post("/api/settlement/issue", { transferId: id }, "settle-issue-all");
+    if (btn) btn.textContent = `${kind === "issue" ? "签发" : "验证"}中 ${done + 1}/${ids.length}…`;
+    const result = await post(kind === "issue" ? "/api/settlement/issue" : "/api/settlement/verify", { transferId: id }, busyKey);
     if (!result.ok) break;
     done += 1;
   }
-  if (btn) btn.textContent = `一键签发（${Math.max(0, ids.length - done)}）`;
-  if (done) toast(`已签发 ${done} 笔 key`, "info");
-}
-
-async function bulkVerify() {
-  if (pending.has("settle-verify-all") || [...pending].some((key) => key.startsWith("settle:"))) return;
-  const transfers = state?.table?.settlement?.transfers || [];
-  const myId = state?.me?.id;
-  const ids = transfers
-    .filter((t) => t.to === myId && t.key && t.status !== "verified")
-    .map((t) => t.id);
-  if (!ids.length) return;
-  const btn = $("#settle-verify-all");
-  let done = 0;
-  for (const id of ids) {
-    if (btn) btn.textContent = `验证中 ${done + 1}/${ids.length}…`;
-    const result = await post("/api/settlement/verify", { transferId: id }, "settle-verify-all");
-    if (!result.ok) break;
-    done += 1;
-  }
-  if (btn) btn.textContent = `一键验证（${Math.max(0, ids.length - done)}）`;
-  if (done) toast(`已验证 ${done} 笔 key`, "info");
+  if (done) toast(`已${kind === "issue" ? "签发" : "验证"} ${done} 笔`, "info");
+  render();
 }
 
 async function shareGateway() {
@@ -917,48 +1643,55 @@ function copyTransferInfo(id) {
     toast("还没有收到 key", "warn");
     return;
   }
-  const url = transfer.gatewayUrl || state?.profile?.gatewayUrl || "(对方没有填网关地址)";
+  const url = transfer.gatewayUrl || "(对方没有填网关地址)";
   copyText(
     `网关地址：${url}\nAPI key：${transfer.key}\n用法：OpenAI 兼容客户端，base URL 指向网关（通常加 /v1），API key 填上一行。`,
     "接入信息已复制",
   );
 }
 
-function statusLabel(status, isPayer, isPayee) {
-  if (status === "pending") return isPayee ? "待对方签发" : "待签发";
-  if (status === "issued") return isPayee ? "待验证" : "已签发";
-  if (status === "failed") return "失败";
-  if (status === "small") return "低于最小额";
-  if (status === "verified") return "已验证";
-  return String(status || "未知");
+/* ============================== confirm ============================== */
+
+function askConfirm(text, title = "确认", okLabel = "确认") {
+  if (confirmResolve) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+    $("#confirm-title").textContent = title;
+    $("#confirm-text").textContent = text;
+    $("#confirm-ok").textContent = okLabel;
+    const dialog = $("#modal-confirm");
+    if (dialog && !dialog.open) dialog.showModal();
+  });
+}
+
+function finishConfirm(value) {
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  const dialog = $("#modal-confirm");
+  if (dialog?.open) dialog.close();
+  if (resolve) resolve(value);
 }
 
 /* ============================== host / table lifecycle ============================== */
 
 async function startHand() {
   const result = await post("/api/table/start", {}, "start");
-  if (result.ok) {
-    view = "table";
-    render();
-  }
+  if (result.ok) setView("table");
 }
 
 async function nextHand() {
   const result = await post("/api/table/next", {}, "next");
-  if (result.ok) {
-    view = "table";
-    render();
-  }
+  if (result.ok) setView("table");
 }
 
 async function endTable() {
   const table = state?.table;
   if (!table) return;
   if (table.phase === "hand") {
-    toast("先打完这一手再结束", "warn");
+    toast("先打完这一手再收桌", "warn");
     return;
   }
-  if (!(await askConfirm("结束牌局并进入结算？", "结束牌局"))) return;
+  if (!(await askConfirm("收桌后进入结算，不能再发牌。", "收桌结算", "收桌"))) return;
   const result = await post("/api/table/end", {}, "end");
   if (result.ok) toast("正在生成结算…", "info");
 }
@@ -971,23 +1704,23 @@ async function leaveTable() {
     toast("先打完这一手再离桌", "warn");
     return;
   }
-  const unsettled = (table.settlement?.transfers || []).filter(
-    (t) => t.status === "pending" || t.status === "issued",
-  ).length;
+  const unsettled = (table.settlement?.transfers || []).filter((t) => t.status === "pending" || t.status === "issued").length;
   let message = host ? "你是房主，离桌会解散牌局。" : "";
   if (unsettled) message += `还有 ${unsettled} 笔未结清，离桌后不会自动完成。`;
   message += "确认离桌？";
-  if (!(await askConfirm(message, "离桌"))) return;
+  if (!(await askConfirm(message, "离桌", "离桌"))) return;
   const result = await post("/api/table/leave", { force: unsettled > 0 }, "leave");
-  if (result.ok && DEMO) {
-    view = "lounge";
-    render();
+  if (result.ok) {
+    sheet = "home";
+    memo.clear();
+    prev = null;
+    fx.clear();
+    if (DEMO) setView("lounge");
   }
 }
 
 async function submitRebuy() {
-  const input = $("#rebuy-amount");
-  const amount = Number(input?.value);
+  const amount = Number($("#rebuy-amount")?.value);
   if (!Number.isInteger(amount) || amount <= 0) {
     toast("补码数量需要是正整数", "warn");
     return;
@@ -996,33 +1729,71 @@ async function submitRebuy() {
   if (result.ok) {
     rebuyOpen = false;
     toast(`已补入 ${fmtChips(amount)} 筹码`, "info");
+    memo.delete("hud");
     render();
   }
 }
 
-/* ============================== lounge handlers ============================== */
+/* ============================== lobby handlers ============================== */
 
 function bindLounge() {
   // The magpie page frame is sandbox="allow-scripts" (no allow-forms), so the
   // browser refuses native form submission. Turn a submit-button click or an
   // Enter press into the same submit event our handlers already listen for.
-  document.addEventListener("click", (event) => {
-    const button = event.target.closest?.('button[type="submit"]');
-    const form = button?.form;
-    if (!form) return;
-    event.preventDefault();
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  }, true);
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.target.matches?.("textarea")) return;
-    const form = event.target.closest?.("form");
-    if (!form || !form.querySelector('button[type="submit"]')) return;
-    event.preventDefault();
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  }, true);
+  document.addEventListener(
+    "click",
+    (event) => {
+      const button = event.target.closest?.('button[type="submit"]');
+      const form = button?.form;
+      if (!form) return;
+      event.preventDefault();
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    },
+    true,
+  );
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Enter" || event.target.matches?.("textarea")) return;
+      const form = event.target.closest?.("form");
+      if (!form || !form.querySelector('button[type="submit"]')) return;
+      event.preventDefault();
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    },
+    true,
+  );
+
+  $("#player-card").addEventListener("click", () => setSheet("profile"));
+  $("#lounge-view").addEventListener("click", (event) => {
+    const go = event.target.closest?.("[data-sheet]");
+    if (go) {
+      setSheet(go.dataset.sheet);
+      return;
+    }
+    const stake = event.target.closest?.(".stake");
+    if (stake) {
+      $("#host-sb").value = stake.dataset.sb;
+      $("#host-bb").value = stake.dataset.bb;
+      $("#host-chips").value = stake.dataset.buyin;
+      syncHostForm();
+      return;
+    }
+    const speed = event.target.closest?.("#speed .pill");
+    if (speed) {
+      $("#host-seconds").value = speed.dataset.seconds;
+      syncHostForm();
+      return;
+    }
+    const step = event.target.closest?.("[data-seats-step]");
+    if (step) {
+      const input = $("#host-seats");
+      input.value = String(clampInt(Number(input.value) + Number(step.dataset.seatsStep), 2, 9));
+      syncHostForm();
+    }
+  });
 
   $("#host-form").addEventListener("submit", onHostSubmit);
-  $("#host-form").addEventListener("input", updateUnitHint);
+  $("#host-form").addEventListener("input", syncHostForm);
   $("#host-unit").addEventListener("change", () => {
     const unit = $("#host-unit").value;
     const input = $("#host-chip-value");
@@ -1031,19 +1802,22 @@ function bindLounge() {
     if (!Number.isFinite(current) || current <= 0 || current === otherDefault) {
       input.value = unit === "tokens" ? "100" : "0.0005";
     }
-    updateUnitHint();
+    syncHostForm();
   });
   $("#join-form").addEventListener("submit", onJoinSubmit);
-  $("#lounge-profile-form").addEventListener("submit", (event) => {
+  $("#lounge-profile-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    saveProfile("#lounge-name", "#lounge-gateway");
+    const result = await saveProfile("#lounge-name", null);
+    if (result.ok) setSheet("home");
   });
+
   document.addEventListener("click", (event) => {
     const avatarButton = event.target.closest?.("[data-avatar]");
     if (avatarButton) {
       selectedAvatar = avatarButton.dataset.avatar || "🦊";
       avatarTouched = true;
       applyAvatarSelection();
+      if (sheet === "profile") paintAvatar($("#avatar-hero"), selectedAvatar);
       return;
     }
     const copyButton = event.target.closest?.("[data-copy-value]");
@@ -1061,8 +1835,6 @@ function bindLounge() {
 
 async function onHostSubmit(event) {
   event.preventDefault();
-  const form = event.currentTarget;
-  if (!form.reportValidity()) return;
   const name = ($("#host-name").value || "").trim() || `${state?.profile?.name || "我的"}牌局`;
   const sb = Number($("#host-sb").value);
   const bb = Number($("#host-bb").value);
@@ -1104,21 +1876,24 @@ async function onHostSubmit(event) {
   const result = await post("/api/table/host", { name, config }, "host");
   if (result.ok) {
     lastInvite = result.invite || state?.table?.invite || lastInvite;
-    toast("牌桌已创建", "info");
+    sheet = "home";
+    setView("table");
     if (lastInvite) showInvite(lastInvite);
   }
 }
 
 async function onJoinSubmit(event) {
   event.preventDefault();
-  const raw = ($("#join-code").value || "").trim();
-  const code = extractInviteCode(raw);
+  const code = extractInviteCode(($("#join-code").value || "").trim());
   if (!code) {
     toast("先粘贴邀请码或带邀请码的链接", "warn");
     return;
   }
   const result = await post("/api/table/join", { code }, "join");
-  if (result.ok) toast("已加入牌桌", "info");
+  if (result.ok) {
+    sheet = "home";
+    toast("已入座", "info");
+  }
 }
 
 async function saveProfile(nameSelector, gatewaySelector) {
@@ -1127,85 +1902,149 @@ async function saveProfile(nameSelector, gatewaySelector) {
     toast("昵称不能为空", "warn");
     return { ok: false };
   }
-  const gatewayUrl = ($(gatewaySelector).value || "").trim();
+  const gatewayUrl = gatewaySelector ? ($(gatewaySelector).value || "").trim() : state?.profile?.gatewayUrl || "";
   const result = await post("/api/profile", { name, avatar: selectedAvatar, gatewayUrl }, "profile");
   if (result.ok) {
     avatarTouched = false;
+    memo.clear();
     toast("资料已保存", "info");
+    render();
   }
   return result;
 }
 
-function updateUnitHint() {
-  const hint = $("#host-unit-hint");
-  if (!hint) return;
-  const unit = $("#host-unit").value;
-  const chipValue = Number($("#host-chip-value").value) || 0;
-  const chips = Number($("#host-chips").value) || 10000;
-  const sample = chips * chipValue;
-  if (unit === "tokens") {
-    hint.textContent = `1 筹码 = ${trimNumber(chipValue)} tokens · ${fmtChips(chips)} 筹码 ≈ ${trimNumber(sample)} tokens`;
-  } else {
-    hint.textContent = `1 筹码 = $${trimNumber(chipValue)} · ${fmtChips(chips)} 筹码 ≈ $${sample.toFixed(2)}`;
-  }
+/* ============================== table / HUD handlers ============================== */
+
+function bindTable() {
+  $("#table").addEventListener("click", (event) => {
+    if (event.target.closest?.("[data-invite-seat]")) {
+      showInvite();
+      return;
+    }
+    if (event.target.closest?.("#mybet")) {
+      if (Date.now() - turnShownAt >= 450) commitPush();
+      return;
+    }
+    if (event.target.closest?.("#knock")) {
+      if (Date.now() - turnShownAt >= 450) knock();
+      return;
+    }
+    const host = event.target.closest?.("[data-host]");
+    if (host) hostAction(host.dataset.host);
+  });
+  $("#table").addEventListener("dblclick", (event) => {
+    if (event.target.closest?.(".seat.is-me.is-live .hole")) foldMine();
+  });
+  // Push your cards toward the middle to fold, the way you would at a real table.
+  $("#seats").addEventListener("pointerdown", (event) => {
+    const hole = event.target.closest?.(".seat.is-me.is-live .hole");
+    if (!hole || event.button > 0) return;
+    event.preventDefault();
+    try {
+      hole.setPointerCapture(event.pointerId);
+    } catch {}
+    const sx = event.clientX;
+    const sy = event.clientY;
+    const move = (ev) => {
+      const dx = ev.clientX - sx;
+      const dy = Math.min(12, ev.clientY - sy);
+      hole.classList.add("is-drag");
+      hole.style.translate = `calc(-50% + ${dx}px) ${dy}px`;
+      hole.style.rotate = `${dx * 0.04}deg`;
+    };
+    const up = (ev) => {
+      hole.removeEventListener("pointermove", move);
+      hole.removeEventListener("pointerup", up);
+      hole.removeEventListener("pointercancel", up);
+      hole.classList.remove("is-drag");
+      const far = sy - ev.clientY > Math.max(60, hole.getBoundingClientRect().height * 0.7);
+      if (far && ev.type === "pointerup") {
+        foldMine();
+        return;
+      }
+      hole.style.translate = "";
+      hole.style.rotate = "";
+    };
+    hole.addEventListener("pointermove", move);
+    hole.addEventListener("pointerup", up);
+    hole.addEventListener("pointercancel", up);
+  });
+  $("#dock-close").addEventListener("click", () => toggleDock(false));
+  $("#chat-form").addEventListener("submit", onChat);
 }
 
-/* ============================== action bar handlers ============================== */
+function hostAction(kind) {
+  if (kind === "start") startHand();
+  else if (kind === "next") nextHand();
+  else if (kind === "end") endTable();
+}
 
-function bindActionBar() {
-  const bar = $("#action-bar");
-  bar.addEventListener("click", (event) => {
+function bindHud() {
+  const hud = $("#action-bar");
+  hud.addEventListener("click", (event) => {
     const button = event.target.closest?.("button");
-    if (!button) return;
-    if (button.dataset.action) {
-      const action = button.dataset.action;
-      if (action === "raise") commitRaise();
-      else sendAction(action);
+    if (!button || button.disabled) return;
+    if (button.dataset.chip) {
+      setPush(push + Number(button.dataset.chip));
       return;
     }
-    if (button.dataset.host === "start") {
-      startHand();
+    if (button.dataset.pushTo) {
+      setPushTo(Number(button.dataset.pushTo));
       return;
     }
-    if (button.dataset.host === "next") {
-      nextHand();
+    if (button.hasAttribute("data-clear")) {
+      setPush(0);
       return;
     }
-    if (button.dataset.host === "end") {
-      endTable();
+    if (button.hasAttribute("data-go") || button.dataset.act === "fold") {
+      // The slip changes under the pointer when the turn arrives; a click that
+      // lands right then was meant for the old one.
+      if (Date.now() - turnShownAt < 450) return;
+      if (button.dataset.act === "fold") foldMine();
+      else commitPush();
       return;
     }
-    if (button.dataset.quick) {
-      const table = state?.table;
-      const mySeat = table?.seats?.find((seat) => seat.isMe || seat.id === table.me?.id);
-      const legal = table?.me?.legal;
-      if (!table || !mySeat || !legal) return;
-      const bounds = raiseBounds(table, legal, mySeat);
-      let value = bounds.min;
-      if (button.dataset.quick === "allin") {
-        value = bounds.max;
-      } else {
-        const fraction = button.dataset.quick === "half" ? 0.5 : 1;
-        const base = bounds.callTo > 0 ? bounds.callTo : 0;
-        value = base + Math.round((Number(table.pot) || 0) * fraction);
-      }
-      value = clampInt(value, bounds.min, bounds.max);
-      const slider = $("#raise-slider");
-      const number = $("#raise-number");
-      if (slider) slider.value = String(value);
-      if (number) number.value = String(value);
-      const submit = $("#raise-submit");
-      if (submit) submit.textContent = raiseButtonText(bounds, value);
+    if (button.dataset.host) {
+      hostAction(button.dataset.host);
       return;
     }
-    if (button.id === "rebuy-toggle") {
+    if (button.dataset.pre) {
+      const kind = button.dataset.pre;
+      const table = state.table;
+      preAction =
+        preAction?.kind === kind
+          ? null
+          : { kind, hand: table.handNo, street: (table.board || []).length, callTo: Number(table.currentBet) || 0 };
+      memo.delete("hud");
+      render();
+      return;
+    }
+    if (button.dataset.hud === "invite") showInvite();
+    else if (button.dataset.hud === "settle") setView("settlement");
+    else if (button.dataset.hud === "rebuy") {
       rebuyOpen = !rebuyOpen;
-      renderActionBar(state.table, state.me?.id || state.table.me?.id);
-      applyPending();
+      memo.delete("hud");
+      render();
+      if (rebuyOpen) $("#rebuy-amount")?.focus();
     }
   });
-
-  bar.addEventListener("submit", (event) => {
+  hud.addEventListener("contextmenu", (event) => {
+    const slot = event.target.closest?.("[data-chip]");
+    if (!slot) return;
+    event.preventDefault();
+    setPush(push - Number(slot.dataset.chip));
+  });
+  hud.addEventListener(
+    "wheel",
+    (event) => {
+      if (!event.target.closest?.(".rack.is-live")) return;
+      event.preventDefault();
+      const bb = Number(state?.table?.config?.bigBlind) || 1;
+      setPush(push + (event.deltaY < 0 ? bb : -bb));
+    },
+    { passive: false },
+  );
+  hud.addEventListener("submit", (event) => {
     if (event.target.id === "rebuy-form") {
       event.preventDefault();
       submitRebuy();
@@ -1219,7 +2058,7 @@ function bindDialogs() {
   $("#btn-invite").addEventListener("click", () => showInvite());
   $("#btn-settlement").addEventListener("click", () => setView("settlement"));
   $("#btn-settings").addEventListener("click", openSettings);
-  $("#btn-log").addEventListener("click", openLog);
+  $("#btn-log").addEventListener("click", () => toggleDock());
   $("#btn-leave").addEventListener("click", leaveTable);
   $("#btn-end").addEventListener("click", endTable);
   $("#confirm-ok").addEventListener("click", () => finishConfirm(true));
@@ -1232,8 +2071,8 @@ function bindDialogs() {
     }
   });
   $("#settle-back").addEventListener("click", () => setView("table"));
-  $("#settle-issue-all").addEventListener("click", bulkIssue);
-  $("#settle-verify-all").addEventListener("click", bulkVerify);
+  $("#settle-issue-all").addEventListener("click", () => bulk("issue"));
+  $("#settle-verify-all").addEventListener("click", () => bulk("verify"));
   $("#settle-cards").addEventListener("click", (event) => {
     if (event.target.closest?.("[data-share-gateway]")) {
       shareGateway();
@@ -1265,7 +2104,6 @@ function bindDialogs() {
   $("#btn-tailscale-gateway").addEventListener("click", () => serveTailscale("gateway"));
   $("#btn-bank-key").addEventListener("click", createBankKey);
   $("#verify-form").addEventListener("submit", onVerifyKey);
-  $("#chat-form").addEventListener("submit", onChat);
 
   for (const id of Object.values(DIALOG_IDS)) {
     const dialog = document.getElementById(id);
@@ -1277,20 +2115,12 @@ function bindDialogs() {
 }
 
 function bindTopbar() {
-  $("#btn-skin").addEventListener("click", () => {
-    setActiveSkin(getSkin() === "gilded" ? "saintdenis" : "gilded");
-  });
+  $("#btn-skin").addEventListener("click", () => setActiveSkin(getSkin() === "gilded" ? "saintdenis" : "gilded"));
   document.addEventListener("click", (event) => {
     const option = event.target.closest?.("[data-skin-choice]");
     if (option) setActiveSkin(option.dataset.skinChoice);
   });
-  for (const id of ["modal-invite", "modal-settings", "modal-log"]) {
-    const dialog = document.getElementById(id);
-    if (!dialog) continue;
-    dialog.addEventListener("close", () => {
-      if (id === "modal-settings") $("#settings-key-list")?.replaceChildren();
-    });
-  }
+  $("#modal-settings").addEventListener("close", () => $("#settings-key-list")?.replaceChildren());
 }
 
 function showInvite(invite) {
@@ -1301,55 +2131,10 @@ function showInvite(invite) {
   }
   lastInvite = value;
   $("#invite-code").value = value.servedCode || value.code || "";
-  const direct = value.served || value.direct || "";
-  $("#invite-direct").value = direct;
+  $("#invite-direct").value = value.served || value.direct || "";
   $("#invite-served").textContent = value.served ? `Serve：${value.served}` : "";
   const dialog = $("#modal-invite");
   if (dialog && !dialog.open) dialog.showModal();
-}
-
-function openLog() {
-  if (!state?.table) {
-    toast("还没有牌桌日志", "warn");
-    return;
-  }
-  renderLogs();
-  const dialog = $("#modal-log");
-  if (dialog && !dialog.open) dialog.showModal();
-  requestAnimationFrame(() => {
-    const list = $("#log-list");
-    if (list) list.scrollTop = list.scrollHeight;
-  });
-}
-
-function renderLogs() {
-  const list = $("#log-list");
-  if (!list) return;
-  const logs = Array.isArray(state?.table?.log) ? state.table.log : [];
-  list.textContent = "";
-  const kindLabels = { system: "系统", deal: "发牌", action: "行动", chat: "聊天", result: "结果" };
-  for (const entry of logs) {
-    const item = document.createElement("li");
-    item.className = "log-item";
-    item.dataset.kind = entry.kind || "system";
-    const time = document.createElement("span");
-    time.className = "log-time";
-    time.textContent = formatClock(entry.at);
-    const kind = document.createElement("span");
-    kind.className = "log-kind";
-    kind.textContent = kindLabels[entry.kind] || entry.kind || "系统";
-    const text = document.createElement("span");
-    text.className = "log-text";
-    text.textContent = entry.text || "";
-    item.append(time, kind, text);
-    list.append(item);
-  }
-  if (!logs.length) {
-    const item = document.createElement("li");
-    item.className = "log-item";
-    item.innerHTML = `<span class="log-time"></span><span class="log-kind"></span><span class="log-text">还没有记录</span>`;
-    list.append(item);
-  }
 }
 
 async function onChat(event) {
@@ -1360,7 +2145,8 @@ async function onChat(event) {
   const result = await post("/api/chat", { text }, "chat");
   if (result.ok) {
     input.value = "";
-    renderLogs();
+    memo.delete("dock");
+    renderDock();
     const list = $("#log-list");
     if (list) list.scrollTop = list.scrollHeight;
   }
@@ -1386,7 +2172,6 @@ async function loadSettingsData() {
       ip: state?.host?.ip || "",
       dns: state?.host?.dns || "",
       serve: state?.host?.serve || "",
-      serveGateway: state?.host?.serveGateway || "",
     };
     healthInfo = { ok: true, uptime: 3725, version: state?.version || "0.1.0" };
     renderSettingsData();
@@ -1397,18 +2182,10 @@ async function loadSettingsData() {
     request("/api/tailscale"),
     request("/api/health"),
   ]);
-  keysInfo =
-    keysResult.status === "fulfilled"
-      ? keysResult.value
-      : { magpie: false, error: keysResult.reason?.message || "读取失败" };
+  keysInfo = keysResult.status === "fulfilled" ? keysResult.value : { magpie: false, error: keysResult.reason?.message || "读取失败" };
   tailscaleInfo =
-    tailscaleResult.status === "fulfilled"
-      ? tailscaleResult.value
-      : { installed: false, error: tailscaleResult.reason?.message || "读取失败" };
-  healthInfo =
-    healthResult.status === "fulfilled"
-      ? healthResult.value
-      : { ok: false, error: healthResult.reason?.message || "读取失败" };
+    tailscaleResult.status === "fulfilled" ? tailscaleResult.value : { installed: false, error: tailscaleResult.reason?.message || "读取失败" };
+  healthInfo = healthResult.status === "fulfilled" ? healthResult.value : { ok: false, error: healthResult.reason?.message || "读取失败" };
   renderSettingsData();
 }
 
@@ -1417,54 +2194,42 @@ function renderSettingsData() {
   const tailscale = tailscaleInfo || {};
   const health = healthInfo || null;
 
-  const healthStatus = $("#health-status");
-  if (healthStatus) {
-    healthStatus.innerHTML = health
-      ? `<div><dt>服务</dt><dd class="${health.ok === false ? "warn" : "ok"}">${health.ok === false ? "不可用" : "正常"}</dd></div>` +
-        `<div><dt>版本</dt><dd>${esc(health.version || state?.version || "—")}</dd></div>` +
-        `<div><dt>运行</dt><dd>${esc(formatUptime(health.uptime))}</dd></div>` +
-        (health.error ? `<div><dt>错误</dt><dd class="warn">${esc(health.error)}</dd></div>` : "")
-      : `<div><dt>状态</dt><dd>未检查</dd></div>`;
-  }
+  $("#health-status").innerHTML = health
+    ? `<div><dt>服务</dt><dd class="${health.ok === false ? "warn" : "ok"}">${health.ok === false ? "不可用" : "正常"}</dd></div>` +
+      `<div><dt>版本</dt><dd>${esc(health.version || state?.version || "—")}</dd></div>` +
+      `<div><dt>运行</dt><dd>${esc(formatUptime(health.uptime))}</dd></div>` +
+      (health.error ? `<div><dt>错误</dt><dd class="warn">${esc(health.error)}</dd></div>` : "")
+    : `<div><dt>状态</dt><dd>未检查</dd></div>`;
 
-  const tailStatus = $("#settings-tailscale-status");
-  if (tailStatus) {
-    const installed = tailscale.installed === true;
-    tailStatus.innerHTML =
-      `<div><dt>Tailscale</dt><dd class="${installed ? "ok" : "warn"}">${installed ? "已安装" : "未连接或未安装"}</dd></div>` +
-      (tailscale.name ? `<div><dt>主机</dt><dd>${esc(tailscale.name)}</dd></div>` : "") +
-      (tailscale.ip ? `<div><dt>IP</dt><dd>${esc(tailscale.ip)}</dd></div>` : "") +
-      (tailscale.dns ? `<div><dt>DNS</dt><dd>${esc(tailscale.dns)}</dd></div>` : "") +
-      `<div><dt>Serve</dt><dd>${esc(tailscale.serve || tailscale.serveGateway || "未开启")}</dd></div>` +
-      (tailscale.error ? `<div><dt>错误</dt><dd class="warn">${esc(tailscale.error)}</dd></div>` : "");
-  }
+  const installed = tailscale.installed === true;
+  $("#settings-tailscale-status").innerHTML =
+    `<div><dt>Tailscale</dt><dd class="${installed ? "ok" : "warn"}">${installed ? "已安装" : "未连接或未安装"}</dd></div>` +
+    (tailscale.name ? `<div><dt>主机</dt><dd>${esc(tailscale.name)}</dd></div>` : "") +
+    (tailscale.ip ? `<div><dt>IP</dt><dd>${esc(tailscale.ip)}</dd></div>` : "") +
+    (tailscale.dns ? `<div><dt>DNS</dt><dd>${esc(tailscale.dns)}</dd></div>` : "") +
+    `<div><dt>Serve</dt><dd>${esc(tailscale.serve || tailscale.serveGateway || "未开启")}</dd></div>` +
+    (tailscale.error ? `<div><dt>错误</dt><dd class="warn">${esc(tailscale.error)}</dd></div>` : "");
 
-  const keyStatus = $("#settings-keys-status");
-  if (keyStatus) {
-    const magpie = keys.magpie === true;
-    keyStatus.innerHTML =
-      `<div><dt>magpie CLI</dt><dd class="${magpie ? "ok" : "warn"}">${magpie ? `已就绪 · ${esc(keys.bin || "magpie")}` : "未找到"}</dd></div>` +
-      `<div><dt>issuer</dt><dd>${keys.issuer?.name ? `${esc(keys.issuer.name)} <span class="muted">${esc(keys.issuer.id || "")}</span>` : "未设置"}</dd></div>` +
-      (keys.error ? `<div><dt>错误</dt><dd class="warn">${esc(keys.error)}</dd></div>` : "");
-  }
+  const magpie = keys.magpie === true;
+  $("#settings-keys-status").innerHTML =
+    `<div><dt>magpie CLI</dt><dd class="${magpie ? "ok" : "warn"}">${magpie ? `已就绪 · ${esc(keys.bin || "magpie")}` : "未找到"}</dd></div>` +
+    `<div><dt>issuer</dt><dd>${keys.issuer?.name ? `${esc(keys.issuer.name)} <span class="muted">${esc(keys.issuer.id || "")}</span>` : "未设置"}</dd></div>` +
+    (keys.error ? `<div><dt>错误</dt><dd class="warn">${esc(keys.error)}</dd></div>` : "");
 
-  const keyList = $("#settings-key-list");
-  if (keyList) {
-    const all = Array.isArray(keys.all) ? keys.all : [];
-    keyList.innerHTML = all.length
-      ? all
-          .map(
-            (key) =>
-              `<div class="key-item"><span class="key-name">${esc(key.name || key.id || "key")}</span>` +
-              `<span class="key-state">${esc(key.state || "")}${key.limit ? ` · ${esc(key.limit)}` : ""}</span></div>`,
-          )
-          .join("")
-      : `<div class="key-item"><span class="key-state">还没有 gateway key</span></div>`;
-  }
+  const all = Array.isArray(keys.all) ? keys.all : [];
+  $("#settings-key-list").innerHTML = all.length
+    ? all
+        .map(
+          (key) =>
+            `<div class="key-item"><span class="key-name">${esc(key.name || key.id || "key")}</span>` +
+            `<span class="key-state">${esc(key.state || "")}${key.limit ? ` · ${esc(key.limit)}` : ""}</span></div>`,
+        )
+        .join("")
+    : `<div class="key-item"><span class="key-state">还没有 gateway key</span></div>`;
 
-  lockButton($("#btn-tailscale-serve"), DEMO || tailscale.installed !== true, DEMO ? "演示模式不支持" : "Tailscale 未就绪");
-  lockButton($("#btn-tailscale-gateway"), DEMO || tailscale.installed !== true, DEMO ? "演示模式不支持" : "Tailscale 未就绪");
-  lockButton($("#btn-bank-key"), DEMO || keys.magpie !== true, DEMO ? "演示模式不支持" : "magpie 未就绪");
+  lockButton($("#btn-tailscale-serve"), DEMO || !installed, DEMO ? "演示模式不支持" : "Tailscale 未就绪");
+  lockButton($("#btn-tailscale-gateway"), DEMO || !installed, DEMO ? "演示模式不支持" : "Tailscale 未就绪");
+  lockButton($("#btn-bank-key"), DEMO || !magpie, DEMO ? "演示模式不支持" : "magpie 未就绪");
   applyPending();
 }
 
@@ -1483,7 +2248,7 @@ async function checkHealth() {
   if (DEMO) {
     healthInfo = { ok: true, uptime: 3725, version: state?.version || "0.1.0" };
     renderSettingsData();
-    toast("演示模式：本机服务状态为本示例", "info");
+    toast("演示模式：本机服务状态为示例", "info");
     return;
   }
   try {
@@ -1528,17 +2293,13 @@ async function onVerifyKey(event) {
   const key = ($("#verify-key").value || "").trim();
   const status = $("#verify-status");
   if (!url || !key) {
-    if (status) {
-      status.textContent = "网关地址和 key 都需要填写";
-      status.className = "inline-status warn";
-    }
+    status.textContent = "网关地址和 key 都需要填写";
+    status.className = "inline-status warn";
     return;
   }
   const result = await post("/api/keys/verify", { url, key }, "verify-key");
-  if (status) {
-    status.textContent = result.ok ? "验证通过" : result.error || "验证失败";
-    status.className = `inline-status ${result.ok ? "ok" : "warn"}`;
-  }
+  status.textContent = result.ok ? "验证通过" : result.error || "验证失败";
+  status.className = `inline-status ${result.ok ? "ok" : "warn"}`;
   if (result.ok) toast("对方 key 可用", "info");
 }
 
@@ -1549,70 +2310,60 @@ function bindKeyboard() {
     if (event.defaultPrevented || event.repeat) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (document.querySelector("dialog[open]")) return;
-    if (event.target.closest?.("input, textarea, select, [contenteditable='true']")) return;
+    if (event.target.closest?.("input:not([type=range]), textarea, select, [contenteditable='true']")) return;
     if (view !== "table" || !state?.table || state.table.phase !== "hand") return;
     const legal = state.table.me?.legal;
     if (!legal) return;
     const key = String(event.key || "").toLowerCase();
+    const bb = Number(state.table.config?.bigBlind) || 1;
     if (key === "f" && legal.fold) {
       event.preventDefault();
-      sendAction("fold");
+      foldMine();
     } else if (key === "c") {
-      if (legal.check) {
-        event.preventDefault();
-        sendAction("check");
-      } else if (Number(legal.call) > 0) {
-        event.preventDefault();
-        sendAction("call");
-      }
-    } else if (key === "r") {
       event.preventDefault();
-      commitRaise();
+      if (legal.check) knock();
+      else if (Number(legal.call) > 0) sendAction("call");
+    } else if (key === "r" || key === "enter") {
+      event.preventDefault();
+      if (push > 0) commitPush();
+      else {
+        const ctx = tableContext();
+        const bounds = raiseBounds(ctx.table, legal, ctx.meSeat);
+        if (bounds.hasRaise) setPushTo(bounds.min);
+        else if (key === "enter") commitPush();
+      }
+    } else if (key === "escape") {
+      setPush(0);
+    } else if (key === "arrowup" || key === "arrowdown") {
+      event.preventDefault();
+      setPush(push + (key === "arrowup" ? bb : -bb));
     }
   });
 }
 
-function startClock() {
-  window.setInterval(updateClock, 250);
-}
-
 function updateClock() {
   const table = state?.table;
-  if (!table) return;
+  if (!table || view !== "table") return;
   const actor = table.phase === "hand" ? table.seats?.find((seat) => seat.id === table.toAct) : null;
   const total = Math.max(1, (Number(table.config?.actionSeconds) || 30) * 1000);
-  const leftMs = table.deadline ? Math.max(0, Number(table.deadline) - Date.now()) : 0;
-  const left = table.deadline ? Math.ceil(leftMs / 1000) : Math.max(0, Number(actor?.timeLeft) || 0);
-
-  for (const node of $$(".seat")) {
-    if (!node.classList.contains("is-turn")) continue;
-    const ring = $(".timer-ring", node);
-    if (!ring) continue;
-    const percent = table.deadline
-      ? Math.max(0, Math.min(100, (leftMs / total) * 100))
-      : Math.max(0, Math.min(100, (left / (total / 1000)) * 100));
+  const leftMs = table.deadline
+    ? Math.max(0, Number(table.deadline) - Date.now())
+    : Math.max(0, Number(actor?.timeLeft) || 0) * 1000;
+  const percent = Math.max(0, Math.min(100, (leftMs / total) * 100));
+  for (const ring of $$(".seat.is-turn .ring")) {
     ring.style.setProperty("--p", percent.toFixed(2));
+    ring.classList.toggle("is-warn", leftMs < total * 0.5 && leftMs >= 7000);
     ring.classList.toggle("is-urgent", leftMs > 0 && leftMs < 7000);
   }
+  const clock = $("#hud-clock");
+  if (clock) clock.textContent = actor ? `${Math.ceil(leftMs / 1000)}s` : "";
 
-  const hint = $("#turn-hint");
-  if (hint) {
-    if (table.phase === "hand" && actor) {
-      const mine = actor.id === table.me?.id || actor.isMe;
-      hint.textContent = mine ? `轮到你行动 · ${left}s` : `${actor.name || "对手"} 思考中 · ${left}s`;
-    } else if (table.phase === "showdown") {
-      hint.textContent = "摊牌";
-    }
-  }
-
-  const wait = $("#wait-timer");
-  if (wait && actor) wait.textContent = `${left}s`;
-
-  const seatNodes = $$(".seat.is-turn .seat-last");
-  for (const node of seatNodes) {
-    const seat = table.seats?.find((entry) => entry.id === table.toAct);
-    if (seat) node.textContent = seat.lastAction || "";
-  }
+  // Expired action call-outs and win counters should leave on their own.
+  const now = Date.now();
+  let stale = false;
+  for (const [id, p] of pops) if (now - p.at > 2700) (pops.delete(id), (stale = true));
+  for (const [id, w] of wins) if (now - w.at > 2500) (wins.delete(id), (stale = true));
+  if (stale && table) renderSeats(tableContext());
 }
 
 /* ============================== pending / view ============================== */
@@ -1621,11 +2372,10 @@ function applyPending() {
   const settleBusy = [...pending].some((key) => key.startsWith("settle"));
   for (const button of $$("[data-pending-key]")) {
     const key = button.dataset.pendingKey;
-    const busy = pending.has(key) || (key === "action" && awaitingState) ||
-      (key.startsWith("settle") && settleBusy);
+    const busy = pending.has(key) || (key === "action" && awaitingState) || (key.startsWith("settle") && settleBusy);
     const locked = button.dataset.locked === "1";
     button.disabled = busy || locked;
-    button.classList.toggle("is-busy", busy);
+    button.classList.toggle("is-busy", pending.has(key) || (key === "action" && awaitingState && pending.has("action")));
     button.setAttribute("aria-busy", busy ? "true" : "false");
   }
 }
@@ -1634,6 +2384,9 @@ function setView(next) {
   if (next === "settlement" && !state?.table?.settlement) return;
   if (next === "table" && !state?.table) return;
   view = next;
+  if (next === "table") {
+    memo.clear();
+  }
   render();
 }
 
@@ -1661,9 +2414,7 @@ async function request(path, body) {
       data = null;
     }
   }
-  if (!response.ok || data?.ok === false) {
-    throw new Error(data?.error || `请求失败（HTTP ${response.status}）`);
-  }
+  if (!response.ok || data?.ok === false) throw new Error(data?.error || `请求失败（HTTP ${response.status}）`);
   return data ?? { ok: true };
 }
 
@@ -1672,10 +2423,10 @@ async function post(path, body, key = "post") {
   pending.add(key);
   applyPending();
   try {
-    const data = DEMO ? await demoPost(path, body) : await request(path, body);
+    const data = DEMO ? await demo.post(path, body) : await request(path, body);
     if (data?.ok === false) throw new Error(data.error || "请求失败");
     if (data?.state && !DEMO) applyState(data.state);
-    if (DEMO) render();
+    if (DEMO) applyState(state);
     return data ?? { ok: true };
   } catch (error) {
     toast(error.message || "请求失败", "error");
@@ -1683,440 +2434,6 @@ async function post(path, body, key = "post") {
   } finally {
     pending.delete(key);
     applyPending();
-  }
-}
-
-/* ============================== demo adapter ============================== */
-
-function demoAction(type, amount) {
-  const table = state?.table;
-  if (!table || table.phase !== "hand") return { ok: false, error: "当前不在手牌中" };
-  const mySeat = table.seats?.find((seat) => seat.isMe || seat.id === table.me?.id);
-  const legal = table.me?.legal;
-  if (!mySeat || !legal) return { ok: false, error: "还没轮到你" };
-  clearTimeout(demoBotTimer);
-  demoBotTimer = null;
-  const now = Date.now();
-
-  if (type === "fold") {
-    mySeat.folded = true;
-    mySeat.lastAction = "弃牌";
-    table.log.push({ at: now, kind: "action", text: `${mySeat.name} 弃牌` });
-  } else if (type === "check") {
-    if (!legal.check) return { ok: false, error: "现在不能过牌" };
-    mySeat.lastAction = "过牌";
-    table.log.push({ at: now, kind: "action", text: `${mySeat.name} 过牌` });
-  } else if (type === "call") {
-    const toCall = Math.max(0, Number(legal.call) || 0);
-    if (toCall <= 0) return { ok: false, error: "现在没有需要跟注的金额" };
-    const pay = Math.min(toCall, mySeat.chips);
-    mySeat.chips -= pay;
-    mySeat.bet += pay;
-    mySeat.committed += pay;
-    mySeat.lastAction = pay < toCall ? `全下 ${pay}` : `跟注 ${pay}`;
-    if (mySeat.chips === 0) mySeat.allIn = true;
-    table.log.push({ at: now, kind: "action", text: `${mySeat.name} ${mySeat.lastAction}` });
-  } else if (type === "bet" || type === "raise" || type === "allin") {
-    const maxTo = mySeat.bet + mySeat.chips;
-    let target = Number(amount);
-    if (!Number.isFinite(target)) target = maxTo;
-    target = clampInt(target, Math.min(mySeat.bet + 1, maxTo), maxTo);
-    const delta = Math.min(target - mySeat.bet, mySeat.chips);
-    if (delta <= 0) return { ok: false, error: "下注金额无效" };
-    const previousBet = Number(table.currentBet) || 0;
-    mySeat.chips -= delta;
-    mySeat.bet += delta;
-    mySeat.committed += delta;
-    if (mySeat.chips === 0) mySeat.allIn = true;
-    if (mySeat.bet > previousBet) {
-      const raiseSize = Math.max(Number(table.config?.bigBlind) || 1, mySeat.bet - previousBet);
-      table.currentBet = mySeat.bet;
-      table.minRaiseTo = mySeat.bet + raiseSize;
-    }
-    mySeat.lastAction = mySeat.allIn ? `全下 ${mySeat.bet}` : `${type === "bet" ? "下注" : "加注到"} ${mySeat.bet}`;
-    table.log.push({ at: now, kind: "action", text: `${mySeat.name} ${mySeat.lastAction}` });
-  } else {
-    return { ok: false, error: "未知动作" };
-  }
-
-  table.pot = sumCommitted(table);
-  table.pots = computePots(table);
-  table.me.legal = null;
-  table.me.handStrength = null;
-  table.toAct = null;
-  table.deadline = null;
-  demoBotBudget = table.seats.filter((seat) => !seat.isMe && !seat.folded && !seat.out && !seat.allIn).length;
-  demoAdvance(table, mySeat.seat);
-  return { ok: true };
-}
-
-function demoAdvance(table, fromSeat) {
-  const seats = table.seats || [];
-  const live = seats.filter((seat) => !seat.folded && !seat.out && !seat.allIn);
-  if (live.length <= 1) {
-    demoShowdown(table);
-    return;
-  }
-  const size = clampInt(Number(table.config?.maxSeats) || 9, 2, 9);
-  let target = null;
-  for (let step = 1; step <= size; step += 1) {
-    const index = (fromSeat + step) % size;
-    const candidate = seats.find((seat) => Number(seat.seat) === index);
-    if (candidate && !candidate.folded && !candidate.out && !candidate.allIn && !candidate.sittingOut) {
-      target = candidate;
-      break;
-    }
-  }
-  if (!target) {
-    demoShowdown(table);
-    return;
-  }
-  table.toAct = target.id;
-  table.deadline = Date.now() + (Number(table.config?.actionSeconds) || 30) * 1000;
-  if (target.isMe) {
-    table.me.legal = demoLegalFor(table, target);
-    table.me.handStrength = table.me.handStrength || { label: "等待行动", category: 0, score: 0 };
-    return;
-  }
-  if (demoBotBudget <= 0) {
-    demoShowdown(table);
-    return;
-  }
-  scheduleDemoBot();
-}
-
-function demoLegalFor(table, seat) {
-  const currentBet = Math.max(0, Number(table.currentBet) || 0);
-  const bet = Math.max(0, Number(seat.bet) || 0);
-  const chips = Math.max(0, Number(seat.chips) || 0);
-  const toCall = Math.max(0, currentBet - bet);
-  const maxTo = bet + chips;
-  const bb = Math.max(1, Number(table.config?.bigBlind) || 50);
-  let minTo = currentBet > 0 ? Math.max(Number(table.minRaiseTo) || 0, currentBet + bb) : Math.min(bb, maxTo);
-  if (minTo > maxTo) minTo = maxTo;
-  const canRaise = maxTo > currentBet && maxTo > bet;
-  return {
-    fold: true,
-    check: toCall === 0,
-    call: toCall,
-    bet: currentBet === 0 ? minTo : null,
-    raise: canRaise && currentBet > 0 ? { min: minTo, max: maxTo } : null,
-    allIn: chips,
-  };
-}
-
-function scheduleDemoBot() {
-  if (!DEMO) return;
-  clearTimeout(demoBotTimer);
-  const table = state?.table;
-  if (!table || table.phase !== "hand") return;
-  const actor = table.seats?.find((seat) => seat.id === table.toAct);
-  if (!actor || actor.isMe || actor.folded || actor.allIn) return;
-  demoBotTimer = window.setTimeout(() => {
-    const currentTable = state?.table;
-    if (!currentTable || currentTable.phase !== "hand") return;
-    const current = currentTable.seats?.find((seat) => seat.id === currentTable.toAct);
-    if (!current || current.isMe) return;
-    const toCall = Math.max(0, (Number(currentTable.currentBet) || 0) - (Number(current.bet) || 0));
-    const pay = Math.min(toCall, current.chips);
-    current.chips -= pay;
-    current.bet += pay;
-    current.committed += pay;
-    if (current.chips === 0) current.allIn = true;
-    current.lastAction = pay > 0 ? `跟注 ${pay}` : "过牌";
-    currentTable.log.push({
-      at: Date.now(),
-      kind: "action",
-      text: `${current.name} ${current.lastAction}`,
-    });
-    currentTable.pot = sumCommitted(currentTable);
-    currentTable.pots = computePots(currentTable);
-    currentTable.toAct = null;
-    currentTable.deadline = null;
-    demoBotBudget -= 1;
-    demoAdvance(currentTable, current.seat);
-    render();
-  }, 1100);
-}
-
-function demoShowdown(table) {
-  clearTimeout(demoBotTimer);
-  demoBotTimer = null;
-  table.phase = "showdown";
-  table.toAct = null;
-  table.deadline = null;
-  table.me.legal = null;
-  table.showdown = null;
-  table.log.push({ at: Date.now(), kind: "system", text: "本手结束" });
-}
-
-function sumCommitted(table) {
-  return (table.seats || []).reduce((sum, seat) => sum + (Number(seat.committed) || 0), 0);
-}
-
-function computePots(table) {
-  const seats = (table.seats || []).filter((seat) => (Number(seat.committed) || 0) > 0);
-  const levels = Array.from(new Set(seats.map((seat) => Number(seat.committed) || 0))).sort((a, b) => a - b);
-  const pots = [];
-  let previous = 0;
-  for (const level of levels) {
-    const contributors = seats.filter((seat) => (Number(seat.committed) || 0) >= level);
-    const amount = (level - previous) * contributors.length;
-    if (amount > 0) {
-      pots.push({
-        amount,
-        eligible: contributors.filter((seat) => !seat.folded && !seat.out).map((seat) => seat.id),
-      });
-    }
-    previous = level;
-  }
-  return pots;
-}
-
-function demoLobbyTable(name, config) {
-  const base = structuredClone(demoBase.table);
-  const meSeat = {
-    ...structuredClone(base.seats[0]),
-    chips: config.startingChips,
-    bet: 0,
-    committed: 0,
-    folded: false,
-    allIn: false,
-    out: false,
-    sittingOut: false,
-    isDealer: true,
-    isSB: false,
-    isBB: false,
-    cards: null,
-    cardsCount: 0,
-    lastAction: "",
-    isMe: true,
-    timeLeft: null,
-  };
-  return {
-    ...base,
-    name,
-    phase: "lobby",
-    handNo: 0,
-    config,
-    dealerSeat: 0,
-    toAct: null,
-    currentBet: 0,
-    minRaiseTo: config.bigBlind,
-    pot: 0,
-    pots: [],
-    board: [],
-    seats: [meSeat],
-    me: { id: state.me?.id || "p_mio", seat: 0, cards: null, legal: null, handStrength: null },
-    log: [{ at: Date.now(), kind: "system", text: `${name} 已创建，等待开局` }],
-    showdown: null,
-    deadline: null,
-  };
-}
-
-function demoStartTable(table) {
-  const config = table?.config ? { ...table.config } : structuredClone(demoBase.table.config);
-  const name = table?.name || demoBase.table.name;
-  const handNo = Math.max(1, (Number(table?.handNo) || 0) + 1);
-  clearTimeout(demoBotTimer);
-  demoBotTimer = null;
-  const next = structuredClone(demoBase.table);
-  next.name = name;
-  next.config = config;
-  next.handNo = handNo;
-  next.phase = "hand";
-  next.settlement = undefined;
-  next.showdown = null;
-  next.deadline = Date.now() + (Number(config.actionSeconds) || 30) * 1000;
-  next.log = [
-    { at: Date.now(), kind: "system", text: `${name} 第 ${handNo} 手开始，盲注 ${fmtChips(config.smallBlind)} / ${fmtChips(config.bigBlind)}` },
-    ...(next.log || []),
-  ];
-  state.table = next;
-  state.mode = "host";
-  if (state.me) state.me.isHost = true;
-  view = "table";
-}
-
-function demoEndTable(table) {
-  clearTimeout(demoBotTimer);
-  demoBotTimer = null;
-  table.phase = "ended";
-  table.toAct = null;
-  table.deadline = null;
-  table.me.legal = null;
-  const settlement = structuredClone(demoSettlementData);
-  settlement.at = Date.now();
-  settlement.transfers = settlement.transfers.map((transfer) => ({
-    ...transfer,
-    unit: table.config?.unit || "cost",
-  }));
-  table.settlement = settlement;
-  table.showdown = {
-    revealed: [
-      {
-        id: "p_mio",
-        name: "Mio",
-        cards: ["Ah", "Kh"],
-        hand: "两对，A 与 K",
-        won: 0,
-      },
-    ],
-    pots: [{ amount: table.pot, winners: [] }],
-  };
-  table.log.push({ at: Date.now(), kind: "result", text: "牌局结束，进入结算" });
-  view = "settlement";
-}
-
-function demoPostFailure(message) {
-  return { ok: false, error: message };
-}
-
-async function demoPost(path, body) {
-  const table = state?.table;
-  const me = state?.me;
-  switch (path) {
-    case "/api/profile": {
-      const name = String(body?.name || "").trim() || state.profile?.name || "Mio";
-      const avatar = String(body?.avatar || selectedAvatar || "🦊");
-      if (state.profile) {
-        state.profile.name = name;
-        state.profile.avatar = avatar;
-        state.profile.gatewayUrl = String(body?.gatewayUrl || "");
-      }
-      if (me) me.name = name;
-      if (table?.seats) {
-        for (const seat of table.seats) {
-          if (seat.isMe || seat.id === me?.id) {
-            seat.name = name;
-            seat.avatar = avatar;
-          }
-        }
-      }
-      selectedAvatar = avatarOf(avatar);
-      avatarTouched = false;
-      return { ok: true };
-    }
-    case "/api/table/host": {
-      const name = String(body?.name || "").trim() || "周五牌局";
-      const config = body?.config || structuredClone(demoBase.table.config);
-      state.mode = "host";
-      if (me) me.isHost = true;
-      if (state.profile && body?.name) state.profile.name = state.profile.name || me?.name;
-      state.table = demoLobbyTable(name, config);
-      view = "table";
-      return { ok: true, invite: state.table.invite };
-    }
-    case "/api/table/join": {
-      const code = String(body?.code || "").trim();
-      if (!code) return demoPostFailure("邀请码为空");
-      const next = structuredClone(demoBase.table);
-      next.name = "周五牌局";
-      next.phase = "hand";
-      next.deadline = Date.now() + (Number(next.config.actionSeconds) || 30) * 1000;
-      state.table = next;
-      state.mode = "guest";
-      if (me) me.isHost = false;
-      view = "table";
-      return { ok: true };
-    }
-    case "/api/table/leave": {
-      clearTimeout(demoBotTimer);
-      demoBotTimer = null;
-      state.table = null;
-      state.mode = "idle";
-      view = "lounge";
-      rebuyOpen = false;
-      return { ok: true };
-    }
-    case "/api/table/start": {
-      if (!me?.isHost) return demoPostFailure("只有房主可以开始");
-      demoStartTable(table);
-      return { ok: true };
-    }
-    case "/api/table/next": {
-      if (!me?.isHost) return demoPostFailure("只有房主可以发下一手");
-      demoStartTable(table);
-      return { ok: true };
-    }
-    case "/api/table/end": {
-      if (!me?.isHost) return demoPostFailure("只有房主可以结束牌局");
-      if (!table) return demoPostFailure("没有牌桌");
-      demoEndTable(table);
-      return { ok: true };
-    }
-    case "/api/table/rebuy": {
-      if (!table) return demoPostFailure("没有牌桌");
-      const amount = Math.round(Number(body?.amount));
-      if (!Number.isInteger(amount) || amount <= 0) return demoPostFailure("补码数量无效");
-      const mySeat = table.seats?.find((seat) => seat.isMe || seat.id === me?.id);
-      if (!mySeat) return demoPostFailure("你不在牌桌上");
-      mySeat.chips += amount;
-      mySeat.out = false;
-      mySeat.folded = false;
-      mySeat.sittingOut = false;
-      table.log.push({ at: Date.now(), kind: "system", text: `${mySeat.name} 补码 ${fmtChips(amount)}` });
-      return { ok: true };
-    }
-    case "/api/action": {
-      return demoAction(body?.type, body?.amount);
-    }
-    case "/api/chat": {
-      const text = String(body?.text || "").trim();
-      if (!text) return demoPostFailure("消息为空");
-      if (table) table.log.push({ at: Date.now(), kind: "chat", text: `${me?.name || "我"}：${text}` });
-      return { ok: true };
-    }
-    case "/api/settlement/issue": {
-      const transfer = table?.settlement?.transfers?.find((item) => item.id === body?.transferId);
-      if (!transfer) return demoPostFailure("找不到这笔转账");
-      if (transfer.from !== me?.id) return demoPostFailure("只有欠款方本机可以签发");
-      transfer.status = "issued";
-      transfer.error = null;
-      return { ok: true };
-    }
-    case "/api/settlement/verify": {
-      const transfer = table?.settlement?.transfers?.find((item) => item.id === body?.transferId);
-      if (!transfer) return demoPostFailure("找不到这笔转账");
-      if (transfer.to !== me?.id) return demoPostFailure("只有收款方本机可以验证");
-      if (!transfer.key) return demoPostFailure("还没有收到 key");
-      transfer.status = "verified";
-      transfer.error = null;
-      return { ok: true };
-    }
-    case "/api/keys/bank": {
-      state.keys = state.keys || { magpie: true, all: [] };
-      state.keys.magpie = true;
-      const issuer = { id: `demo-${Date.now().toString(36)}`, name: body?.id || "poker-bank" };
-      state.keys.issuer = issuer;
-      state.keys.all = [issuer, ...(state.keys.all || [])];
-      return { ok: true, issuer };
-    }
-    case "/api/keys/verify": {
-      if (!body?.url || !body?.key) return demoPostFailure("地址和 key 都需要");
-      return { ok: true, url: body.url };
-    }
-    case "/api/tailscale/serve": {
-      if (state.host) state.host.serve = `https://${state.host.dns || "host"}:${body?.port || 8443}`;
-      return { ok: true };
-    }
-    case "/api/tailscale/serve-gateway": {
-      if (state.host) state.host.serveGateway = `https://${state.host.dns || "host"}:${body?.port || 8444}`;
-      return { ok: true };
-    }
-    case "/api/health":
-      return { ok: true, uptime: 3725, version: state?.version || "0.1.0" };
-    default:
-      return demoPostFailure("演示模式暂不支持这个操作");
-  }
-}
-
-function resetDemoDeadline(table) {
-  if (!table) return;
-  if (table.phase === "hand") {
-    const actor = table.seats?.find((seat) => seat.id === table.toAct);
-    const seconds = Math.max(1, Number(actor?.timeLeft) || Number(table.config?.actionSeconds) || 30);
-    table.deadline = Date.now() + seconds * 1000;
   }
 }
 
@@ -2128,26 +2445,28 @@ function peerDown() {
 
 function setConnection(kind, text) {
   const box = $("#conn");
-  const label = $("#conn-text");
   if (box) box.dataset.state = kind;
-  if (label) {
-    label.textContent =
-      text ||
-      (kind === "open"
-        ? "已连接"
-        : kind === "demo"
-          ? "演示模式"
-          : kind === "error"
-            ? "重连中"
-            : "连接中");
-  }
+  const label = $("#conn-text");
+  if (label) label.textContent = text || "";
 }
 
+function buildAvatarPickers() {
+  for (const picker of $$(".avatar-picker")) {
+    picker.innerHTML = AVATARS.map(
+      (a) =>
+        `<button class="avatar-option" type="button" data-avatar="${a.emoji}" aria-label="${a.label}">` +
+        avatarInner(a.emoji, a.key) +
+        `</button>`,
+    ).join("");
+  }
+  applyAvatarSelection();
+}
 
 function applyAvatarSelection() {
   for (const button of $$("[data-avatar]")) {
-    button.classList.toggle("is-selected", button.dataset.avatar === selectedAvatar);
-    button.setAttribute("aria-pressed", button.dataset.avatar === selectedAvatar ? "true" : "false");
+    const on = button.dataset.avatar === selectedAvatar;
+    button.classList.toggle("is-selected", on);
+    button.setAttribute("aria-pressed", on ? "true" : "false");
   }
 }
 
@@ -2168,6 +2487,8 @@ function extractInviteCode(text) {
       return query[1];
     }
   }
+  const hash = raw.match(/#(POKER1\.[^\s]+)/);
+  if (hash) return hash[1];
   return raw;
 }
 
@@ -2189,7 +2510,6 @@ async function copyText(text, message) {
   area.setAttribute("readonly", "");
   area.style.position = "fixed";
   area.style.left = "-9999px";
-  area.style.opacity = "0";
   document.body.append(area);
   area.select();
   let copied = false;
@@ -2216,24 +2536,11 @@ function toast(text, level = "info") {
   body.textContent = String(text || "");
   node.append(mark, body);
   holder.append(node);
-  while (holder.children.length > 4) holder.firstElementChild.remove();
+  while (holder.children.length > 3) holder.firstElementChild.remove();
   window.setTimeout(() => {
     node.classList.add("is-leaving");
     window.setTimeout(() => node.remove(), 220);
-  }, 4200);
-}
-
-function avatarKey(value) {
-  return AVATAR_KEYS[String(value ?? "")] || "";
-}
-
-function tagAvatarOptions() {
-  for (const button of $$("[data-avatar]")) {
-    const key = avatarKey(button.dataset.avatar);
-    const url = key ? skinAsset(key) : "";
-    if (url) button.style.setProperty("--avatar-art", `url("${url}")`);
-    else button.style.removeProperty("--avatar-art");
-  }
+  }, 3600);
 }
 
 function setActiveSkin(name) {
@@ -2242,128 +2549,16 @@ function setActiveSkin(name) {
   try {
     localStorage.setItem("poker-skin", name);
   } catch {
-    /* private mode */
+    /* sandboxed */
   }
-  tagAvatarOptions();
+  buildAvatarPickers();
   updateSkinButtons();
+  memo.clear();
   render();
 }
 
 function updateSkinButtons() {
   const current = getSkin();
-  const button = $("#btn-skin");
-  if (button) button.textContent = SKINS[current].short;
-  for (const option of $$("[data-skin-choice]")) {
-    option.classList.toggle("is-selected", option.dataset.skinChoice === current);
-  }
-}
-
-function chipFor(amount) {
-  const n = Number(amount) || 0;
-  if (n >= 5000) return "chip-5000";
-  if (n >= 1000) return "chip-1000";
-  if (n >= 500) return "chip-500";
-  if (n >= 100) return "chip-100";
-  return "chip-25";
-}
-
-function avatarOf(value) {
-  const text = String(value || "").trim();
-  if (!text) return "♠";
-  if (AVATAR_ALIASES[text.toLowerCase()]) return AVATAR_ALIASES[text.toLowerCase()];
-  return Array.from(text).length <= 4 ? text : "♠";
-}
-
-function initialOf(name) {
-  const text = String(name || "").trim();
-  return text ? Array.from(text)[0].toUpperCase() : "?";
-}
-
-function fmtChips(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "0";
-  return Math.round(number).toLocaleString("en-US");
-}
-
-function trimNumber(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "0";
-  return number.toLocaleString("en-US", { maximumFractionDigits: 4 });
-}
-
-function currencySymbol(currency) {
-  const code = String(currency || "USD").toUpperCase();
-  if (code === "USD") return "$";
-  if (code === "CNY" || code === "RMB" || code === "JPY") return "¥";
-  if (code === "EUR") return "€";
-  if (code === "GBP") return "£";
-  return `${code} `;
-}
-
-function formatAmount(amount, unit, currency) {
-  const number = Number(amount);
-  if (!Number.isFinite(number)) return "—";
-  if (unit === "tokens") return `${trimNumber(number)} tokens`;
-  return `${currencySymbol(currency)}${number.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 4,
-  })}`;
-}
-
-function fiatFromChips(chips, config) {
-  if (!config || !Number.isFinite(Number(config.chipValue))) return "";
-  const value = (Number(chips) || 0) * Number(config.chipValue);
-  if (config.unit === "tokens") return `≈ ${trimNumber(value)} tokens`;
-  return `≈ ${currencySymbol(config.currency)}${value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 4,
-  })}`;
-}
-
-function formatExpiry(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
-}
-
-function formatClock(value) {
-  const date = new Date(Number(value) || value);
-  if (Number.isNaN(date.getTime())) return "--:--";
-  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
-function formatUptime(seconds) {
-  const total = Number(seconds);
-  if (!Number.isFinite(total) || total < 0) return "—";
-  const minutes = Math.floor(total / 60);
-  if (minutes < 60) return `${minutes} 分钟`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours} 小时 ${minutes % 60} 分`;
-}
-
-function secondsLeft(table, seat) {
-  if (table.deadline) return Math.max(0, Math.ceil((Number(table.deadline) - Date.now()) / 1000));
-  return Math.max(0, Math.ceil(Number(seat?.timeLeft) || 0));
-}
-
-function seatTimePercent(table, seat) {
-  const total = Math.max(1, Number(table.config?.actionSeconds) || 30);
-  return Math.max(0, Math.min(100, (secondsLeft(table, seat) / total) * 100));
-}
-
-function clampInt(value, min, max) {
-  const number = Math.round(Number(value));
-  if (!Number.isFinite(number)) return Math.round(Number(min) || 0);
-  return Math.min(Math.max(number, Math.round(Number(min) || 0)), Math.round(Number(max) || 0));
-}
-
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (character) => {
-    if (character === "&") return "&amp;";
-    if (character === "<") return "&lt;";
-    if (character === ">") return "&gt;";
-    if (character === '"') return "&quot;";
-    return "&#39;";
-  });
+  $("#btn-skin").textContent = SKINS[current].short;
+  for (const option of $$("[data-skin-choice]")) option.classList.toggle("is-selected", option.dataset.skinChoice === current);
 }
