@@ -24,7 +24,7 @@
     "poker",
     "tailscale"
   ],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "magpie": ">=0.1.1340"
   },

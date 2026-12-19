@@ -136,4 +136,4 @@ docs/ASSETS.md           GPT Image 素材清单
 
 ## License
 
-MIT
+APACHE2.0NC-1.0 — see [LICENSE](LICENSE) (https://github.com/tacticodotai/apache2.0nc).
